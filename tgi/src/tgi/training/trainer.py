@@ -22,9 +22,10 @@ import torch.nn as nn
 
 from ..env.sim import IsaacLocoSim
 from ..foot_pred import FootholdPredictor, FPMTrainer
+from ..robot import checkpoint_robot
 from ..mdp import RewardCfg, normalize_xi, unflatten_state
 from ..mdp.interface import XY_DRIFT, Z_DRIFT, mirror_full_scan, mirror_joints, mirror_proprio, mirror_scan
-from ..policy_io import bootstrap_footholds, build_mdp, make_policy, perceive, set_scan_mode
+from ..policy_io import bootstrap_footholds, build_mdp, make_policy, perceive, scan_dim, set_scan_mode
 from ..world_model import Critic, ReplayBuffer, WorldModel, networks
 from .collector import Collector
 from .config import REPO
@@ -32,7 +33,7 @@ from .logger import TrainLogger
 from .optim import MuonAdam, cosine_lr, load_optimizer_state, make_optimizer, set_lr, skip_if_nonfinite
 
 # floor of the per-dimension error scale: position, rotation, velocity, angular velocity, q, qd
-ERR_FLOOR = (3e-3,) * 3 + (5e-3,) * 3 + (2e-2,) * 3 + (5e-2,) * 3 + (3e-3,) * 29 + (5e-2,) * 29
+BASE_ERR_FLOOR = (3e-3,) * 3 + (5e-3,) * 3 + (2e-2,) * 3 + (5e-2,) * 3
 
 
 class Profiler:
@@ -83,14 +84,13 @@ class Trainer:
         set_scan_mode(cfg.scan)
         self.mirror_extra = mirror_full_scan if cfg.scan == "full" else mirror_scan
         os.makedirs(cfg.log_dir, exist_ok=True)
-        json.dump(vars(cfg), open(os.path.join(cfg.log_dir, "args.json"), "w"), indent=2)
 
         # simulator first; torch gets the rest of --vram_gb
         free0, total = torch.cuda.mem_get_info()
         self.sim = sim = IsaacLocoSim(cfg.num_envs, dev, seed=cfg.seed, stones_share=cfg.stepping_stones,
                                       sgs_spawns=cfg.sgs_spawns, sgs_dirs=cfg.sgs_dirs, sgs_window=cfg.sgs_window,
                                       sgs_neighbor=cfg.sgs_neighbor, sgs_target=cfg.sgs_target, pit_step=cfg.pit_step,
-                                      straight_frac=cfg.straight_frac)
+                                      straight_frac=cfg.straight_frac, robot=cfg.robot, fixed_dynamics=cfg.fixed_dynamics)
         sim_gb = (free0 - torch.cuda.mem_get_info()[0]) / 1e9
         torch_gb = cfg.vram_gb - sim_gb
         assert torch_gb > 1.0, f"--vram_gb {cfg.vram_gb} is too small: the simulator alone uses {sim_gb:.2f} GB"
@@ -109,11 +109,16 @@ class Trainer:
         if cfg.term_hole > 0:  # the same gap termination in the simulator as in imagination
             sim.extra_termination = lambda S: mdp.terrain.hole_margin(S[0], S[1]) < cfg.term_hole
 
-        self.wm = WorldModel(mdp.terrain.wm_dim, tuple(cfg.wm_hidden)).to(dev)
-        self.pi = make_policy(dev)  # base env observation layout, Isaac joint order
+        self.spec = sim.spec
+        self.control = sim.control_manifest()
+        self.control.update(scan=cfg.scan, proprio_dim=self.spec.proprio, system_state_dim=self.spec.system,
+                            policy_obs_dim=self.spec.proprio + scan_dim())
+        self.wm = WorldModel(mdp.terrain.wm_dim, tuple(cfg.wm_hidden), n_joints=self.spec.n).to(dev)
+        self.pi = make_policy(dev, cfg.robot)  # base env observation layout, Isaac joint order
         self.critic = Critic(mdp.critic_dim).to(dev)
-        self.fpm = FootholdPredictor().to(dev) if cfg.fpm else None
+        self.fpm = FootholdPredictor(self.spec.system).to(dev) if cfg.fpm else None
         self.fpm_trainer = FPMTrainer(self.fpm) if cfg.fpm else None
+        self.fpm_has_fit = False
         self.opt_wm = make_optimizer(cfg.wm_opt, self.wm, cfg.lr, muon_lr_mult=cfg.muon_lr_mult)
         self.opt_pi = make_optimizer(cfg.pi_opt, self.pi, cfg.pi_lr, betas=(0.9, 0.95), muon_lr_mult=cfg.muon_lr_mult)
         self.opt_v = make_optimizer("adam", self.critic, cfg.lr)
@@ -124,11 +129,13 @@ class Trainer:
         self.start_it, self.wall_offset, sim_steps = 0, 0.0, 0
         if cfg.resume:
             self.start_it, self.wall_offset, sim_steps = self._load(cfg.resume)
+        with open(os.path.join(cfg.log_dir, "args.json"), "w") as f:
+            json.dump(vars(cfg), f, indent=2)
         self.t_start = time.time() - self.wall_offset
-        self.err_floor = torch.tensor(ERR_FLOOR, device=dev)
+        self.err_floor = torch.tensor(BASE_ERR_FLOOR + (3e-3,) * self.spec.n + (5e-2,) * self.spec.n, device=dev)
         self._compile()
 
-        self.buffer = ReplayBuffer(cfg.buffer_steps, cfg.num_envs, dev)
+        self.buffer = ReplayBuffer(cfg.buffer_steps, cfg.num_envs, dev, n_joints=self.spec.n)
         names = list(sim.cfg.scene.terrain.terrain_generator.sub_terrains.keys())
         self.logger = TrainLogger(cfg.log_dir, resume=self.start_it > 0, log_every=cfg.log_every, terrain_names=names,
                                   device=dev)
@@ -148,11 +155,14 @@ class Trainer:
     # 恢复网络、兼容的优化器状态与训练进度计数，供中断后继续训练。
     def _load(self, path: str) -> tuple[int, float, int]:
         ck = torch.load(path, map_location=self.dev)
+        if checkpoint_robot(ck) != self.spec or ck.get("args", {}).get("scan", "foothold") != self.cfg.scan or bool(ck.get("fpm") is not None) != bool(self.fpm is not None):
+            raise ValueError("Resume requires the same robot, scan mode and FPM configuration")
         self.wm.load_state_dict(ck["wm"])
         self.pi.load_state_dict(ck["pi"])
         self.critic.load_state_dict(ck["critic"])
         if self.fpm is not None and ck.get("fpm") is not None:
             self.fpm.load_state_dict(ck["fpm"])
+            self.fpm_has_fit = self.fpm.norm.count.item() > 0
         for key, opt in (("opt_wm", self.opt_wm), ("opt_pi", self.opt_pi), ("opt_v", self.opt_v)):
             if key in ck and not load_optimizer_state(opt, ck[key], self.dev):
                 print(f"resume: {key} optimizer type changed, starting it fresh", flush=True)
@@ -161,14 +171,14 @@ class Trainer:
     # 写入带优化器的最新恢复点，同时按迭代号保留一份供评估或导出使用的模型快照。
     def save(self, it: int):
         ck = {"wm": self.wm.state_dict(), "pi": self.pi.state_dict(), "critic": self.critic.state_dict(),
-              "fpm": self.fpm.state_dict() if self.fpm is not None else None, "fpm_active": self.fpm_active(it),
-              "interface": "base_g1_env", "opt_wm": self.opt_wm.state_dict(), "opt_pi": self.opt_pi.state_dict(),
+              "fpm": self.fpm.state_dict() if self.fpm is not None else None, "fpm_active": self.fpm_active(it - 1),
+              "interface": f"base_{self.spec.name}_env", "control": self.control, "opt_wm": self.opt_wm.state_dict(), "opt_pi": self.opt_pi.state_dict(),
               "opt_v": self.opt_v.state_dict(), "iteration": it, "wall_time": time.time() - self.t_start,
               "sim_steps": self.collector.steps, "args": vars(self.cfg), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}  # fmt: skip
         last = os.path.join(self.cfg.log_dir, "last.pt")
         torch.save(ck, last + ".tmp")
         os.replace(last + ".tmp", last)
-        keep = ("pi", "wm", "critic", "fpm", "fpm_active", "interface", "iteration", "wall_time", "sim_steps", "args",
+        keep = ("pi", "wm", "critic", "fpm", "fpm_active", "interface", "control", "iteration", "wall_time", "sim_steps", "args",
                 "saved_at")  # the policy checkpoint, without the optimizer states
         torch.save({k: ck[k] for k in keep}, os.path.join(self.cfg.log_dir, f"ckpt_{it:06d}.pt"))
 
@@ -182,7 +192,8 @@ class Trainer:
 
     # 判断当前迭代是否已到启用落脚点预测的阶段，之前感知使用固定脚点。
     def fpm_active(self, it: int) -> bool:
-        return self.fpm is not None and it >= self.cfg.fpm_bootstrap
+        past_bootstrap = it >= self.cfg.fpm_bootstrap
+        return self.fpm is not None and past_bootstrap and (self.spec.name != "h1" or self.fpm_has_fit)
 
     # 定义多步动力学损失和单步想象等常用计算，再按配置选择是否编译。
     def _compile(self):
@@ -224,7 +235,7 @@ class Trainer:
                 fh = fh.detach()
             else:
                 with torch.no_grad():
-                    fh = fpm(mdp.system_state(S1, cmd).detach()) if use_fpm else bootstrap_footholds(o.shape[0], dev)
+                    fh = fpm(mdp.system_state(S1, cmd).detach()) if use_fpm else bootstrap_footholds(o.shape[0], dev, self.spec.footholds)
             extra = perceive(mdp, S1, K1, fh, xy_d, z_d)
             logp = -((a_i.detach() - mu) ** 2).sum(-1) / (2 * cfg.imag_noise**2)
             return S1, K1, torch.sigmoid(lg), a, o1, extra, logp
@@ -289,7 +300,7 @@ class Trainer:
         with torch.no_grad():
             o = mdp.proprio(S, a_prev, cmd, xi)
             c0 = h["c1"][:, 0]
-            fh = self.fpm(mdp.system_state(S, cmd)) if use_fpm else bootstrap_footholds(B, dev)
+            fh = self.fpm(mdp.system_state(S, cmd)) if use_fpm else bootstrap_footholds(B, dev, self.spec.footholds)
             extra = perceive(mdp, S, K, fh, xy_d, z_d)
         # 冻结动力学、价值和落点网络的参数，策略的动作仍可通过动力学预测影响未来回报。
         requires_grad(self.wm, critic, self.fpm, flag=False)
@@ -300,7 +311,7 @@ class Trainer:
         self.prof.tick("pi_setup")
         for t in range(H):
             Aps.append(a_prev)
-            eps = cfg.imag_noise * torch.randn(B, 29, device=dev) if use_lr else torch.zeros(B, 29, device=dev)
+            eps = cfg.imag_noise * torch.randn(B, self.spec.n, device=dev) if use_lr else torch.zeros(B, self.spec.n, device=dev)
             S, K, c, a_prev, o, extra, logp = self.imag_step(S, K, o, extra, a_prev, cmd, xi, xi_n, xy_d, z_d, use_fpm, eps)
             Ss.append(S), Ks.append(K), Cs.append(c), As.append(a_prev), Lps.append(logp)
             if t < H - 1:
@@ -432,6 +443,9 @@ class Trainer:
                     self.fpm_trainer.refresh_labels(self.buffer, self.mdp.kin)
                 self.prof.tick("fpm_labels")
                 logger.add_fpm(self.fpm_trainer.update(self.buffer, self.mdp, cfg.fpm_batch, steps=cfg.fpm_steps))
+                if not self.fpm_has_fit and self.fpm_trainer.n_cand and cfg.fpm_steps > 0:
+                    self.fpm_has_fit = True
+                    print(f"FPM first fit: {self.fpm_trainer.n_cand} frames with both future touchdowns", flush=True)
             self.prof.tick("fpm")
             if it >= cfg.wm_only_iters and it >= self.start_it + cfg.resume_wm_only:
                 logger.add_policy(*self.policy_update(self.fpm_active(it)))

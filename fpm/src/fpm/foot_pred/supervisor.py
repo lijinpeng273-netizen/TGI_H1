@@ -36,12 +36,16 @@ class FootPredictionSupervisor:
         refit_iters: int = 500,
         num_samples: int = 500_000,
         train_kwargs: dict | None = None,
+        aligned_sole_labels: bool = False,
     ):
+        self.aligned_sole_labels = aligned_sole_labels
         self.train = train
         self.num_steps_per_iter = num_steps_per_iter
         self.bootstrap_steps = bootstrap_iters * num_steps_per_iter
         self.refit_steps = refit_iters * num_steps_per_iter
         self.record_steps = math.ceil(num_samples / env.num_envs)
+        if aligned_sole_labels:
+            self.record_steps = min(self.record_steps, self.refit_steps - 1)
         self.train_kwargs = train_kwargs or {}
         self.device = env.device
 
@@ -72,6 +76,8 @@ class FootPredictionSupervisor:
             if self.buffers is None:
                 print(f"[FPM] recording at iteration {self.step_count // self.num_steps_per_iter}")
                 self.buffers = {"system_state": [], "system_contact": [], "system_pose": []}
+                if self.aligned_sole_labels:
+                    self.buffers["episode_steps"] = []
             self._record(env)
         elif phase == self.record_steps and self.buffers is not None:
             self._refit()
@@ -81,7 +87,12 @@ class FootPredictionSupervisor:
         obs_manager = env.observation_manager
         cached = getattr(obs_manager, "_obs_buffer", None) or {}
         for name, buf in self.buffers.items():
-            value = cached[name] if name in cached else obs_manager.compute_group(name)
+            if name == "episode_steps":
+                value = env.episode_length_buf
+            elif self.aligned_sole_labels:
+                value = obs_manager.compute_group(name)
+            else:
+                value = cached[name] if name in cached else obs_manager.compute_group(name)
             buf.append(value.clone().cpu())
 
     # 沿时间轴堆叠轨迹，重新拟合并保存预测器，把新文件设为当前模型。
@@ -91,14 +102,17 @@ class FootPredictionSupervisor:
         iteration = self.step_count // self.num_steps_per_iter
         save_path = os.path.join(self.log_dir, f"foot_model_{iteration}.pt")
         print(f"[FPM] refitting on {hist['system_state'].shape[:2]} (envs, steps)")
-        fit_foot_predictor(
+        model, _ = fit_foot_predictor(
             hist["system_state"],
             hist["system_contact"].float(),
             hist["system_pose"],
+            episode_steps=hist.get("episode_steps"),
             save_path=save_path,
             device=self.device,
             **self.train_kwargs,
         )
+        if model is None:
+            return
         self.model_path = save_path
         self.model_ready = True
 

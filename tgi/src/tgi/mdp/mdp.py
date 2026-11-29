@@ -14,9 +14,10 @@ from dataclasses import dataclass
 import torch
 
 from .interface import JointMap, policy_proprio, system_state
-from .kinematics import G1Kinematics
+from .kinematics import HumanoidKinematics
 from .rotations import mat_to_6d, mat_to_quat, quat_to_mat, yaw_mat
 from ..constants import NUM_J, POSE_STD, match_values
+from fpm.h1_spec import JOINT_NAMES as H1_JOINT_NAMES
 from .terrain import TerrainFeatures
 
 INV_DIM = 6 + 3 + 3 + NUM_J + NUM_J  # height comes from the terrain features
@@ -60,7 +61,7 @@ class RewardCfg:
     term_hole: float = 0.3  # >0: terminate when the pelvis is less than this above the highest nearby terrain
 
 
-# 将骨盆姿态转为四元数，与位置、速度和关节状态打包为回放池的 71 维向量。
+# 将骨盆姿态转为四元数，与位置、速度和关节状态打包为回放池的 13 + 2J 维向量。
 def flatten_state(S) -> torch.Tensor:
     p, R, v, w, q, qd = S
     return torch.cat((p, mat_to_quat(R), v, w, q, qd), -1)
@@ -68,7 +69,8 @@ def flatten_state(S) -> torch.Tensor:
 
 # 拆开回放状态向量，并将骨盆四元数恢复为计算运动所用的旋转矩阵。
 def unflatten_state(x: torch.Tensor):
-    return x[..., 0:3], quat_to_mat(x[..., 3:7]), x[..., 7:10], x[..., 10:13], x[..., 13:42], x[..., 42:71]
+    q, dq = x[..., 13:].chunk(2, dim=-1)
+    return x[..., :3], quat_to_mat(x[..., 3:7]), x[..., 7:10], x[..., 10:13], q, dq
 
 
 # 去掉绝对位置和航向，保留倾斜、机身坐标下的速度及关节运动状态。
@@ -84,8 +86,11 @@ def invariant_features(S) -> torch.Tensor:
 
 # 提取并缩放影响动力学的随机化参数，编码器偏置留给观测构造使用。
 def normalize_xi(xi: torch.Tensor) -> torch.Tensor:
-    """Dynamics-relevant context only; the encoder bias (xi[4:33]) only affects observations."""
-    e = xi[..., 4 + NUM_J :]
+    """Dynamics context excludes the per-joint encoder offsets, which affect only observations."""
+    e = xi[..., -5:]
+    if xi.shape[-1] == 9 + len(H1_JOINT_NAMES):  # H1 stores calibrated multipliers, G1 stores absolute friction.
+        return torch.cat(((xi[..., :1] - 0.75) / 0.45, xi[..., 1:4] / 0.03, (e[..., :3] - 1.) / 0.2,
+                          e[..., 3:4] / 2 - 1, (e[..., 4:5] - 1) / 2), -1)
     return torch.cat(((xi[..., :1] - 0.75) / 0.45, xi[..., 1:4] / 0.03, e[..., 0:1] / 0.15 - 1, e[..., 1:2] / 0.075 - 1,
                       (e[..., 2:3] - 1.1) / 0.4, e[..., 3:4] / 2 - 1, (e[..., 4:5] - 1) / 2), -1)  # fmt: skip
 
@@ -95,28 +100,29 @@ XI_N_DIM = 9
 
 class MDP:
     # 连接运动学和地形，准备关节顺序、默认姿态、软限位及奖励计算所需的关节分组。
-    def __init__(self, kin: G1Kinematics, terrain: TerrainFeatures, default_q: torch.Tensor, joint_names: list[str],
+    def __init__(self, kin: HumanoidKinematics, terrain: TerrainFeatures, default_q: torch.Tensor, joint_names: list[str],
                  soft_lo: torch.Tensor, soft_hi: torch.Tensor, action_scale: torch.Tensor,
-                 cfg: RewardCfg = RewardCfg()):
+                 cfg: RewardCfg = RewardCfg(), policy_joints=None):
         self.kin, self.terrain, self.cfg = kin, terrain, cfg
         self.default_q = default_q
         self.action_scale = action_scale
         self.soft_lo, self.soft_hi = soft_lo, soft_hi
         dev = default_q.device
-        self.jmap = JointMap(joint_names, dev)
+        self.n = len(joint_names)
+        self.jmap = JointMap(joint_names, dev, policy_joints) if policy_joints is not None else JointMap(joint_names, dev)
         import re
 
         # 按关节名的正则表达式生成掩码，分别选出腰、髋或手臂参与惩罚。
         def mask(pat):
             return torch.tensor([1.0 if re.fullmatch(pat, n) else 0.0 for n in joint_names], device=dev)
 
-        self.m_waist = mask(r"waist.*")
+        self.m_waist = mask(r"waist.*|torso_joint")
         self.m_hip = mask(r".*_hip_(roll|yaw)_joint")
         self.m_arms = mask(r".*_(shoulder_.*|elbow|wrist_.*)_joint")
         self.q0_isaac = self.jmap.to_isaac(default_q)
         self.std = {k: torch.tensor(match_values(POSE_STD[k], joint_names), device=dev)
                     for k in ("std_standing", "std_walking", "std_running")}
-        self.critic_dim = INV_DIM + terrain.wm_dim + 2 + 6 + 3 + XI_N_DIM + terrain.critic_dim
+        self.critic_dim = 12 + 2 * self.n + terrain.wm_dim + 2 + 6 + 3 + XI_N_DIM + terrain.critic_dim
 
     # 从给定状态求出双脚与躯干运动，再查地形，供本步的感知、奖励和终止共用。
     def context(self, S) -> dict:
@@ -135,9 +141,9 @@ class MDP:
 
     # 将上一动作换成策略的关节顺序，结合编码器偏置和可选噪声生成本体感觉。
     def proprio(self, S, a_prev_mj, cmd, xi, noise: bool = True) -> torch.Tensor:
-        """Policy proprioception (99): sim encoder bias xi[4:33] corrupts the joint positions."""
+        """Policy proprioception includes the simulator encoder bias in the joint positions."""
         return policy_proprio(S, self.jmap.to_isaac(a_prev_mj), cmd, self.q0_isaac, self.jmap,
-                              bias_mj=xi[..., 4 : 4 + NUM_J], noise=noise)
+                              bias_mj=xi[..., 4 : 4 + self.n], noise=noise)
 
     # 从当前状态和速度指令组装落脚点预测器的输入。
     def system_state(self, S, cmd) -> torch.Tensor:

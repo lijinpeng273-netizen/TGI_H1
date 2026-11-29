@@ -1,7 +1,7 @@
-# 封装 Newton 中的并行 G1 环境，为世界模型提供仿真转移。
+# 封装 Newton 中的并行行走环境，为世界模型提供仿真转移。
 # 这里管理域随机化、地形课程和速度扰动，并在自动重置前保存终止状态。
 
-"""Batched G1 simulator for world-model transitions: the base G1 env on Isaac Lab 3 with Newton physics.
+"""Batched humanoid simulator for world-model transitions on Isaac Lab 3 with Newton physics.
 
 MJCF joint order and wxyz quaternions throughout. Differences to the base env: stepping stones from
 ``tgi/env/terrains.py``, the success-guided curriculum (``tgi/env/sgs.py``), our own domain randomization (reported in
@@ -14,7 +14,8 @@ import math
 
 import torch
 
-from ..constants import G1_MJCF, MAX_LAG, NUM_J
+from ..constants import MAX_LAG
+from ..robot import get_robot
 from .env_cfg import make_isaac_env_cfg
 
 _APP = None
@@ -41,13 +42,17 @@ class IsaacLocoSim:
     def __init__(self, num_envs: int, device: str, seed: int = 0, stones_share: float = 0.6, push_interval_s=(1.0, 3.0),
                  push_vel=None, play: bool = False, cfg=None, sgs_spawns: int = 4, sgs_dirs: int = 4, sgs_window: int = 16,
                  sgs_neighbor: float = 0.25, sgs_target: float = 0.8, pit_step: float = 0.05,
-                 straight_frac: float = 0.0):
+                 straight_frac: float = 0.0, robot: str = "g1", fixed_dynamics: bool = False):
         launch_app()
         import mujoco
         from isaaclab.envs import ManagerBasedRLEnv
         from isaaclab.terrains import TerrainImporter
 
-        cfg = cfg or make_isaac_env_cfg(num_envs, seed, stones_share, pit_step=pit_step)
+        self.spec = get_robot(robot)
+        self.fixed_dynamics = fixed_dynamics
+        if fixed_dynamics and robot != "h1":
+            raise ValueError("--fixed_dynamics is an H1 calibration option")
+        cfg = cfg or make_isaac_env_cfg(num_envs, seed, stones_share, pit_step=pit_step, robot=robot)
         if sgs_spawns > 1:  # spawn patches tile the reset event's square instead of widening it
             n = int(round(sgs_spawns ** 0.5))
             assert n * n == sgs_spawns, sgs_spawns
@@ -80,8 +85,10 @@ class IsaacLocoSim:
         # zero-yaw episodes: no heading control, ang_vel_z = 0
         self.straight_frac = straight_frac
         self.straight = torch.zeros(num_envs, dtype=torch.bool, device=device)
-        self.env = _Env(cfg)
-        TerrainImporter.import_mesh = orig_import
+        try:
+            self.env = _Env(cfg)
+        finally:
+            TerrainImporter.import_mesh = orig_import
         self.env._loco_sim = self
         self.terrain_mesh = meshes["terrain"]
         self.robot = self.env.scene["robot"]
@@ -89,7 +96,7 @@ class IsaacLocoSim:
         self.dt = self.env.step_dt
 
         # joint order: MJCF in tgi, breadth-first in Isaac Lab
-        self.kin_model = mujoco.MjModel.from_xml_path(G1_MJCF)
+        self.kin_model = self.spec.kinematics()
         self.joint_names = [self.kin_model.joint(i).name for i in range(self.kin_model.njnt)
                             if self.kin_model.jnt_type[i] == mujoco.mjtJoint.mjJNT_HINGE]
         isaac_names = list(self.robot.joint_names)
@@ -100,19 +107,27 @@ class IsaacLocoSim:
         self.default_q = d.default_joint_pos.torch[0, self.i_of_m].clone()
         lim = d.soft_joint_pos_limits.torch[0, self.i_of_m]
         self.soft_limits = (lim[:, 0].clone(), lim[:, 1].clone())
-        self.action_scale = torch.full((NUM_J,), 0.25, device=device)
-        self.feet = self.contact.find_bodies(".*_ankle_roll_link")[0]
+        self.action_scale = torch.full((self.spec.n,), cfg.actions.joint_pos.scale, device=device)
+        self.feet, feet_names = self.contact.find_bodies(list(self.spec.feet), preserve_order=True)
+        if tuple(feet_names) != self.spec.feet:
+            raise ValueError(f"Foot contact sensors resolved to {feet_names}")
         self.torso = self.robot.find_bodies("torso_link")[0][0]
         self.act_term = self.env.action_manager.get_term("joint_pos")
 
+        action_names = list(self.act_term._joint_names)
+        if sorted(action_names) != sorted(self.joint_names):
+            raise ValueError(f"Action term has unexpected joints: {action_names}")
+        if robot == "h1" and tuple(action_names) != self.spec.joints:
+            raise ValueError(f"H1 action order does not match its policy: {action_names}")
+        self.action_from_mj = [self.joint_names.index(n) for n in action_names]
         self._randomize()
         self.push_interval = push_interval_s
         self.push_vel = push_vel if push_vel is not None else {
             "x": 0.5, "y": 0.5, "z": 0.4, "roll": 0.52, "pitch": 0.52, "yaw": 0.78}
-        self.push_on = not play
+        self.push_on = not play and not fixed_dynamics
         self.next_push = self._sample_push_time(num_envs)
         self.t = torch.zeros(num_envs, device=device)
-        self.a_prev = torch.zeros(num_envs, NUM_J, device=device)
+        self.a_prev = torch.zeros(num_envs, self.spec.n, device=device)
         self.ep_ret = torch.zeros(num_envs, device=device)
         self.ep_len = torch.zeros(num_envs, device=device)
 
@@ -143,6 +158,8 @@ class IsaacLocoSim:
         self._first = True
         self.env.reset()
         self._first = False
+        if self.fixed_dynamics:
+            self._check_fixed_h1()
         self.start_xy[:] = self.robot.data.root_link_pose_w.torch[:, :2]
 
     # 返回课程采样器的总体成功率、覆盖率和采样分布统计。
@@ -177,10 +194,27 @@ class IsaacLocoSim:
         from isaaclab_newton.envs.mdp import events as nev  # noqa: F401  (binding helper lives with the backend)
         import warp as wp
 
-        model = self.env.sim.physics_manager.get_model()
+        from newton import ModelFlags
+        manager = self.env.sim.physics_manager
+        model = manager.get_model()
         mu = wp.to_torch(r._root_view.get_attribute("shape_material_mu", model)[:, 0])
+        if self.spec.name == "h1" and self.fixed_dynamics:
+            mu[:] = 1.
+            manager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
+            self.fr = torch.ones(N, device=dev)
+            self.com = torch.zeros(N, 3, device=dev)
+            self.dmass = torch.zeros(N, device=dev)
+            self.jf = self.fr.clone()
+            self.damp = self.fr.clone()
+            self.arm = self.fr.clone()
+            self.bias = torch.zeros(N, self.spec.n, device=dev)
+            self.lag = torch.zeros(N, device=dev, dtype=torch.long)
+            self.act_term.lag[:] = self.lag
+            self._h1_joint_parameters()
+            return
         self.fr = u(0.3, 1.2, N)
         mu[:] = self.fr.unsqueeze(-1)
+        manager.add_model_change(ModelFlags.SHAPE_PROPERTIES)
         # torso com offset and added mass
         com = r.data.body_com_pose_b.torch.clone()
         self.com = torch.stack((u(-0.025, 0.025, N), u(-0.025, 0.025, N), u(-0.03, 0.03, N)), -1)
@@ -191,23 +225,69 @@ class IsaacLocoSim:
         mass[:, self.torso] += self.dmass
         r.set_masses_index(masses=mass[:, [self.torso]], body_ids=[self.torso])
         # joints: friction (abs), armature (scale), shared over joints per env
-        self.jf = u(0.0, 0.3, N)
-        r.write_joint_friction_coefficient_to_sim_index(joint_friction_coeff=self.jf.unsqueeze(-1).expand(N, NUM_J).contiguous())
-        self.arm = u(0.7, 1.5, N)
-        arm0 = r.data.joint_armature.torch.clone()
-        r.write_joint_armature_to_sim_index(armature=arm0 * self.arm.unsqueeze(-1))
+        if self.spec.name == "h1":
+            self.jf, self.damp, self.arm = (u(0.8, 1.2, N) for _ in range(3))
+            self._h1_joint_parameters()
+        else:
+            self.jf = u(0.0, 0.3, N)
+            self.damp = torch.zeros(N, device=dev)
+            r.write_joint_friction_coefficient_to_sim_index(joint_friction_coeff=self.jf.unsqueeze(-1).expand(N, self.spec.n).contiguous())
+            self.arm = u(0.7, 1.5, N)
+            r.write_joint_armature_to_sim_index(armature=r.data.joint_armature.torch.clone() * self.arm.unsqueeze(-1))
         # encoder bias (observation only, MJCF order) and actuation lag (physics steps)
-        self.bias = u(-0.015, 0.015, N, NUM_J)
+        self.bias = u(-0.015, 0.015, N, self.spec.n)
         self.lag = torch.randint(0, MAX_LAG + 1, (N,), device=dev)
         self.act_term.lag[:] = self.lag
 
-    # 按约定顺序打包本环境的随机化参数，随转移保存以便重建动力学和观测条件。
+    def _h1_joint_parameters(self):
+        from fpm.h1_spec import load_parameters
+        rows = load_parameters()["passive"]
+        def scaled(field, scale):
+            base = scale.new_tensor([rows[n][field] for n in self.robot.joint_names])
+            return (scale[:, None] * base).contiguous()
+        self.robot.write_joint_friction_coefficient_to_sim_index(
+            joint_friction_coeff=scaled("frictionloss", self.jf),
+            joint_viscous_friction_coeff=scaled("damping", self.damp))
+        self.robot.write_joint_armature_to_sim_index(armature=scaled("armature", self.arm))
+
+    def _check_fixed_h1(self):
+        from fpm.h1_spec import load_parameters
+        rows = load_parameters()["passive"]
+        data = self.robot.data
+        for field, prop in (("armature", data.joint_armature), ("frictionloss", data.joint_friction_coeff),
+                            ("damping", data.joint_viscous_friction_coeff)):
+            actual = prop.torch
+            target = actual.new_tensor([rows[n][field] for n in self.robot.joint_names]).expand_as(actual)
+            torch.testing.assert_close(actual, target, rtol=1e-5, atol=1e-8, msg=f"H1 {field} after reset")
+        mass = data.body_mass.torch.sum(-1)
+        torch.testing.assert_close(mass, torch.full_like(mass, 51.649896), rtol=1e-5, atol=1e-4,
+                                   msg="Fixed H1 total mass after reset")
+
+    def control_manifest(self):
+        meta = self.spec.control()
+        idx = [self.joint_names.index(n) for n in self.spec.joints]
+        default_q = self.default_q[idx]
+        if self.spec.name == "h1":
+            torch.testing.assert_close(default_q, default_q.new_tensor(meta["default_q"]), rtol=1e-5, atol=1e-6,
+                                       msg="H1 backend default joint positions differ from the MJCF home pose")
+        meta.update(default_q=default_q.cpu().tolist(), control_dt=float(self.dt),
+                    action_scale=float(self.action_scale[0].item()))
+        if self.spec.name == "h1":
+            # Articulation attributes are in backend order. Export the gains used by the simulation.
+            ordered = [list(self.robot.joint_names).index(n) for n in self.spec.joints]
+            for key, prop in (("kp", self.robot.data.joint_stiffness), ("kd", self.robot.data.joint_damping),
+                              ("effort_limit", self.robot.data.joint_effort_limits)):
+                actual = prop.torch[0, ordered]
+                torch.testing.assert_close(actual, actual.new_tensor(meta[key]), rtol=1e-5, atol=1e-6,
+                                           msg=f"H1 {key} does not match its calibrated controller configuration")
+                meta[key] = actual.cpu().tolist()
+        return meta
+
     def xi(self) -> torch.Tensor:
-        z = torch.zeros(self.N, 1, device=self.device)
-        return torch.cat((self.fr.unsqueeze(-1), self.com, self.bias, self.jf.unsqueeze(-1), z, self.arm.unsqueeze(-1),
+        return torch.cat((self.fr.unsqueeze(-1), self.com, self.bias, self.jf.unsqueeze(-1), self.damp.unsqueeze(-1), self.arm.unsqueeze(-1),
                           self.lag.float().unsqueeze(-1), self.dmass.unsqueeze(-1)), -1)
 
-    # 取出基座和关节状态，换成约定的四元数与关节顺序，生成独立的 71 维快照。
+    # 取出基座和关节状态，换成约定的四元数与关节顺序，生成含 13 + 2J 个分量的快照。
     def flat_state(self) -> torch.Tensor:
         d = self.robot.data
         pose = d.root_link_pose_w.torch
@@ -330,7 +410,7 @@ class IsaacLocoSim:
         a_prev = self.a_prev.clone()
         self.cmd_dist += cmd[:, :2].norm(dim=-1) * self.dt
         self._snap = None
-        _, rew, term, timeout, extras = self.env.step(a[:, self.m_of_i])
+        _, rew, term, timeout, extras = self.env.step(a[:, self.action_from_mj])
         self._enforce_straight()  # (the 10 s command resample redraws heading envs and ang_vel_z)
         s1, c1 = self.flat_state(), self.foot_contact()
         done = term | timeout

@@ -16,4 +16,4 @@ dependencies = ["mujoco>=3.3", "onnx", "onnxruntime", "mediapy", "matplotlib"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-tgi = ["assets/*.xml", "assets/*.usd", "assets/unitree_g1/*.xml", "assets/unitree_g1/meshes/*.STL", "deploy/*.json"]
+tgi = ["assets/*.xml", "assets/*.usd", "assets/*.usdc", "assets/unitree_g1/*.xml", "assets/unitree_g1/meshes/*.STL", "deploy/*.json"]

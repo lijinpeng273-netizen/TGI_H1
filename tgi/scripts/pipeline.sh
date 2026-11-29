@@ -20,7 +20,7 @@ export TGI_PYTHON=$PY
 # 1. training (GPU)
 OMNI_KIT_ACCEPT_EULA=YES PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True $PY scripts/train.py --log_dir "$DIR" "${EXTRA[@]}" "$@" >> "$DIR/raw.log" 2>&1
 
-# 2. final export + evaluation (sim2sim on CPU MuJoCo with Unitree's G1 MJCF, Isaac Lab on the GPU)
+# 2. final export + evaluation (sim2sim on CPU MuJoCo with the exported robot's MJCF, Isaac Lab on the GPU)
 CKPT=$(ls "$DIR"/ckpt_*.pt | sort | tail -1)
 IT=$($PY -c "import re,sys; print(int(re.findall(r'ckpt_(\d+)', sys.argv[1])[0]))" "$CKPT")
 RUN=$DIR/export_$(printf %06d "$IT")
@@ -29,4 +29,5 @@ for t in stairs:0.20 fpmstones:0.6 fpmstones:1.0; do
   CUDA_VISIBLE_DEVICES= $PY scripts/sim2sim.py --export_dir "$RUN" --terrains "$t" --seconds 12 --workers 1 \
     --video "$DIR/final_${t//[:.]/}.mp4" > /dev/null 2>&1 || true
 done
-echo "pipeline done: $RUN (play it from fpm/ with: python scripts/play.py --checkpoint $(realpath $RUN)/model_$IT.pt)" | tee -a "$DIR/final_eval.txt"
+TASK=$("$PY" -c 'import json,sys; print("FPM-"+json.load(open(sys.argv[1])).get("robot","g1").upper()+"-Play-v0")' "$RUN/exported/deploy.json")
+echo "pipeline done: $RUN (from fpm/: python scripts/play.py --task $TASK --checkpoint $(realpath "$RUN/model_$IT.pt"))" | tee -a "$DIR/final_eval.txt"

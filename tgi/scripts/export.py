@@ -13,21 +13,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 
 import torch
 import torch.nn as nn
 
-import tgi.deploy
-from tgi.mdp.interface import (ACTION_SCALE, DEFAULT_POSE, FOOTHOLD_SCAN_DIM, ISAAC_JOINTS, POLICY_OBS_DIM, PROPRIO_DIM,
-                               SYSTEM_STATE_DIM)  # fmt: skip
+from tgi.mdp.interface import FOOTHOLD_SCAN_DIM, FULL_SCAN_DIM
 from tgi.policy_io import load_policy_bundle
-
-CRITIC_OBS_DIM = PROPRIO_DIM + 33 * 21 + FOOTHOLD_SCAN_DIM  # base env CriticCfg: policy terms + height_scan + foothold_scan
-# --scan full: the critic has no foothold_scan
-CRITIC_OBS_DIM_FULL = PROPRIO_DIM + 33 * 21
-# the base env's actuator gains (Isaac joint order), used by sim2sim
-GAINS = os.path.join(os.path.dirname(os.path.abspath(tgi.deploy.__file__)), "g1_gains.json")
 
 
 # 将输入的均值和标准差折叠进策略第一层的权重和偏置，使导出的网络直接接收原始观测。
@@ -48,9 +39,9 @@ class _ActorCritic(nn.Module):
     """Parameter layout of rsl-rl-lib 3.3.0's ``ActorCritic`` (scalar std), without importing rsl-rl."""
 
     # 把已训练的策略装入 rsl-rl 兼容结构，并为格式所需的价值网络和动作标准差创建参数。
-    def __init__(self, actor: nn.Sequential, std: float, critic_dim: int = CRITIC_OBS_DIM):
+    def __init__(self, actor: nn.Sequential, std: float, critic_dim: int):
         super().__init__()
-        self.std = nn.Parameter(std * torch.ones(29))
+        self.std = nn.Parameter(std * torch.ones(actor[-1].out_features))
         self.actor = actor
         dims, layers = [critic_dim, 512, 256, 128], []
         for d0, d1 in zip(dims[:-1], dims[1:]):
@@ -59,7 +50,7 @@ class _ActorCritic(nn.Module):
 
 
 # 按 rsl-rl 检查点布局打包策略、配套网络和优化器字段，并记录来源迭代。
-def rsl_rl_checkpoint(actor: nn.Sequential, iteration: int, std: float = 0.3, critic_dim: int = CRITIC_OBS_DIM) -> dict:
+def rsl_rl_checkpoint(actor: nn.Sequential, iteration: int, critic_dim: int, std: float = 0.3) -> dict:
     ac = _ActorCritic(actor, std, critic_dim)
     opt = torch.optim.Adam(ac.parameters(), lr=1e-3)
     return {"model_state_dict": ac.state_dict(), "optimizer_state_dict": opt.state_dict(), "iter": iteration,
@@ -79,45 +70,39 @@ def main():
 
     actor = baked_actor(b.pi)
     # the baked actor must match the trained policy
-    full = b.fpm is None and b.args.get("scan", "foothold") == "full"
-    o, e = torch.randn(64, PROPRIO_DIM), torch.randn(64, b.pi.extra_dim) * 0.3
+    spec = b.spec
+    scan = b.args.get("scan", "foothold")
+    predicted = scan == "foothold" and b.fpm is not None and b.ck.get("fpm_active", True)
+    mode = "full" if scan == "full" else ("predicted" if predicted else "fixed")
+    o, e = torch.randn(64, spec.proprio), torch.randn(64, b.pi.extra_dim) * 0.3
     with torch.no_grad():
         err = (actor(torch.cat((o, e), -1)) - b.pi(o.unsqueeze(1), e)).abs().max().item()
-    assert err < 1e-3, err
-    torch.save(rsl_rl_checkpoint(actor, it, critic_dim=CRITIC_OBS_DIM_FULL if full else CRITIC_OBS_DIM),
-               os.path.join(out, f"model_{it}.pt"))
-    if b.fpm is None:  # --scan full (evaluate with FPM_POLICY_SCAN=full) or --fpm 0 (fixed footholds): no foot model
-        torch.onnx.export(actor, (torch.zeros(1, PROPRIO_DIM + b.pi.extra_dim),), os.path.join(out, "exported", "policy.onnx"),
-                          input_names=["obs"], output_names=["actions"], dynamo=False)
-        kind = "full-height-scan" if full else "fixed-foothold"
-        print(f"exported {kind} policy to {out} (baked-actor max err {err:.2e}); no foot model")
-        return
-
-    foot = torch.jit.script(b.fpm.exportable().eval())
-    torch.jit.save(foot, os.path.join(out, f"foot_model_{it}.pt"))
-    s = torch.randn(8, SYSTEM_STATE_DIM)
-    assert (torch.jit.load(os.path.join(out, f"foot_model_{it}.pt"))(s) - b.fpm(s).flatten(-2)).abs().max() < 1e-4
-
-    torch.onnx.export(actor, (torch.zeros(1, POLICY_OBS_DIM),), os.path.join(out, "exported", "policy.onnx"),
+    if err >= 1e-3:
+        raise ValueError(f"Exported normalization mismatch: {err}")
+    critic_dim = spec.proprio + FULL_SCAN_DIM + (0 if mode == "full" else FOOTHOLD_SCAN_DIM)
+    torch.save(rsl_rl_checkpoint(actor, it, critic_dim), os.path.join(out, f"model_{it}.pt"))
+    ex = os.path.join(out, "exported")
+    obs_dim = spec.proprio + b.pi.extra_dim
+    torch.onnx.export(actor, (torch.zeros(1, obs_dim),), os.path.join(ex, "policy.onnx"),
                       input_names=["obs"], output_names=["actions"], dynamo=False)
-    torch.onnx.export(b.fpm.exportable().eval(), (torch.zeros(1, 1, SYSTEM_STATE_DIM),),
-                      os.path.join(out, "exported", "foot_model.onnx"), input_names=["obs"], output_names=["pred"],
-                      dynamic_axes={"obs": {0: "batch_size"}, "pred": {0: "batch_size"}}, dynamo=False)
-    g = json.load(open(GAINS))
-    assert g["joint_names"] == ISAAC_JOINTS
-    cfg = {k: g[k] for k in ("kp", "kd", "effort_limit")}
-    q0 = [next((v for p, v in DEFAULT_POSE.items() if re.fullmatch(p, j)), 0.0) for j in ISAAC_JOINTS]
-    cfg.update({
-        "interface": "fpm G1 locomotion env",
-        "joint_names": ISAAC_JOINTS, "default_q": q0, "action_scale": ACTION_SCALE, "control_dt": 0.02,
-        "policy_obs": "base_lin_vel(3), 0.2*base_ang_vel(3), projected_gravity(3), cmd(3), q-q0(29), 0.05*qd(29), "
-                      "last_action(29, clip 10), foothold_scan(2 x [foothold_xy(2), 7x7 heights])",
-        "fpm_input": "system_state(70): base_lin_vel, base_ang_vel, projected_gravity, cmd, q-q0, qd",
-        "foothold_scan": "torso-mounted yaw-aligned 1.6x1.0 m grid, 0.05 m; 7x7 nodes around the nearest node to each "
-                         "foothold (x-major); value clip(torso_z - terrain_z - 0.5, -1, 1)",
-        "source_ckpt": os.path.abspath(a.ckpt), "iteration": it, "train_hours": b.ck["wall_time"] / 3600,
-    })  # fmt: skip
-    json.dump(cfg, open(os.path.join(out, "exported", "deploy.json"), "w"), indent=1)
+    if predicted:
+        foot = b.fpm.exportable().eval()
+        path = os.path.join(out, f"foot_model_{it}.pt")
+        torch.jit.save(torch.jit.script(foot), path)
+        state = torch.randn(8, spec.system)
+        torch.testing.assert_close(torch.jit.load(path)(state), b.fpm(state).flatten(-2), rtol=1e-4, atol=1e-5)
+        torch.onnx.export(foot, (torch.zeros(1, 1, spec.system),), os.path.join(ex, "foot_model.onnx"),
+                          input_names=["obs"], output_names=["pred"],
+                          dynamic_axes={"obs": {0: "batch_size"}, "pred": {0: "batch_size"}}, dynamo=False)
+    cfg = dict(b.ck["control"] if "control" in b.ck else spec.control())
+    cfg.update(interface=f"base_{spec.name}_env", scan=scan, perception=mode, policy_obs_dim=obs_dim,
+               proprio_dim=spec.proprio, system_state_dim=spec.system, iteration=it,
+               term_angle=b.args.get("term_angle", 0.7), term_height=0.3,
+               policy_obs="v_b, 0.2*w_b, gravity_b, command, q-q0, 0.05*dq, last_action, terrain",
+               terrain_layout="33x21 y-major" if scan == "full" else "L,R: xy then 7x7 heights (x-major)",
+               source_ckpt=os.path.abspath(a.ckpt), train_hours=b.ck.get("wall_time", 0.) / 3600)
+    with open(os.path.join(ex, "deploy.json"), "w") as f:
+        json.dump(cfg, f, indent=2)
     print(f"exported to {out} (baked-actor max err {err:.2e})")
 
 

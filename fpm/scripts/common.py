@@ -1,4 +1,7 @@
 import os
+import copy
+import json
+from pathlib import Path
 
 import gymnasium as gym
 import torch
@@ -8,7 +11,41 @@ from fpm.foot_pred import latest_foot_model
 from fpm.vecenv import FiniteRslRlVecEnvWrapper
 
 
+def apply_export_interface(task, cfg, checkpoint):
+    """Use the exact H1/G1 and perception configuration stored alongside a TGI export."""
+    path = Path(checkpoint).resolve().parent / "exported" / "deploy.json"
+    if not path.is_file():
+        return
+    meta = json.loads(path.read_text())
+    robot = meta.get("robot", "g1")
+    if not task.startswith(f"FPM-{robot.upper()}-"):
+        raise ValueError(f"Checkpoint contains {robot}, requested task is {task}")
+    if robot == "h1":
+        from fpm.h1_spec import asset_hashes
+        if meta.get("asset_sha256") != asset_hashes():
+            raise ValueError("H1 evaluation requires the calibrated assets used for this checkpoint")
+    mode = meta.get("perception", "predicted")
+    policy, critic = cfg.observations.policy, cfg.observations.critic
+    if mode == "full":
+        policy.height_scan = copy.deepcopy(critic.height_scan)
+        policy.foothold_scan = critic.foothold_scan = None
+    elif mode in ("predicted", "fixed"):
+        for group in (policy, critic):
+            if group.foothold_scan is None:
+                raise ValueError("The checkpoint expects foothold patches; unset FPM_POLICY_SCAN=full")
+            group.foothold_scan.params["fixed_footholds"] = mode == "fixed"
+        if mode == "predicted":
+            paired = path.parent.parent / f"foot_model_{meta['iteration']}.pt"
+            if not paired.is_file():
+                raise FileNotFoundError(f"Missing paired FPM: {paired}")
+            for group in (policy, critic):
+                group.foothold_scan.params["checkpoint_fpm"] = str(paired)
+    else:
+        raise ValueError(f"Unknown perception mode {mode!r}")
+
+
 def make_env_and_policy(task: str, env_cfg, agent_cfg, checkpoint: str, device: str | None = None):
+    apply_export_interface(task, env_cfg, checkpoint)
     run_dir = os.path.dirname(os.path.abspath(checkpoint))
     env_cfg.log_dir = run_dir
     env_cfg.load_run_dir = run_dir
@@ -17,7 +54,17 @@ def make_env_and_policy(task: str, env_cfg, agent_cfg, checkpoint: str, device: 
         agent_cfg.device = device
     print(f"[INFO] policy {checkpoint}\n[INFO] FPM {latest_foot_model(run_dir)}")
     env = FiniteRslRlVecEnvWrapper(gym.make(task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
-    return env, load_actor(checkpoint, env.unwrapped.device), run_dir
+    if is_legacy_checkpoint(checkpoint):
+        policy = load_actor(checkpoint, env.unwrapped.device)
+    else:
+        import importlib.metadata
+        from isaaclab_rl.rsl_rl import handle_deprecated_rsl_rl_cfg
+        from rsl_rl.runners import OnPolicyRunner
+        agent = handle_deprecated_rsl_rl_cfg(agent_cfg, importlib.metadata.version("rsl-rl-lib"))
+        runner = OnPolicyRunner(env, agent.to_dict(), log_dir=None, device=agent.device)
+        runner.load(checkpoint)
+        policy = runner.get_inference_policy(device=env.unwrapped.device)
+    return env, policy, run_dir
 
 
 def is_legacy_checkpoint(checkpoint: str) -> bool:

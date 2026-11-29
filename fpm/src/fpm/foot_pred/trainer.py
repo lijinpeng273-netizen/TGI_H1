@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset, random_split
 
-from .labels import foothold_labels
+from .labels import foothold_labels, future_sole_targets
 from .model import FootPredictor, NormalizedFootPredictor
 
 
@@ -23,12 +23,23 @@ def fit_foot_predictor(
     train_fraction: float = 0.8,
     reset_xy_jump: float = 0.5,
     num_feet: int = 2,
-) -> tuple[nn.Module, float]:
+    episode_steps: torch.Tensor | None = None,
+) -> tuple[nn.Module | None, float]:
     with torch.inference_mode(False), torch.enable_grad():
         state_hist, contact_hist, pose_hist = state_hist.clone(), contact_hist.clone(), pose_hist.clone()
 
         x = state_hist[:, :-1].reshape(-1, state_hist.shape[-1])
-        y = foothold_labels(contact_hist, pose_hist, num_feet, reset_xy_jump).reshape(x.shape[0], -1)
+        if episode_steps is None:
+            y = foothold_labels(contact_hist, pose_hist, num_feet, reset_xy_jump).reshape(x.shape[0], -1)
+        else:
+            reset_after = episode_steps[:, 1:] <= episode_steps[:, :-1]
+            xy, seen = future_sole_targets(contact_hist, pose_hist, reset_after)
+            usable = seen.all(dim=-1).reshape(-1)
+            y = xy.reshape(x.shape[0], 2 * num_feet)[usable]
+            x = x[usable]
+            print(f"[FPM] {len(x)} frames with both future touchdowns in this episode")
+            if int(train_fraction * len(x)) < 2 or int(train_fraction * len(x)) >= len(x):
+                return None, float("nan")
 
         dataset = TensorDataset(x, y)
         num_train = int(train_fraction * len(dataset))

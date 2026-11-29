@@ -1,5 +1,7 @@
 # Terrain-Grounded Imagination
 
+This checkout defaults to the calibrated **19-DoF Unitree H1** for TGI and the FPM/PPO baseline. The original paper, videos and published metrics below refer to G1. See the [H1 implementation guide in Chinese](docs/H1迁移实施说明.md) for assets, joint order, reward changes and training commands.
+
 <p align="center">
   <img src="media/method.gif" width="640" alt="Method overview: rollout in simulation, terrain-grounded imagination, a poorly supported touchdown, backpropagating the imagined return, event-gated return, policy update">
 </p>
@@ -33,7 +35,7 @@ Terrain-grounded imagination (TGI) trains a Unitree G1 humanoid to walk over sta
 
 ## Results
 
-The released recipe (the defaults of `scripts/train.py`, 8192 environments) after 40k iterations, on the `fpm` validation suites (Isaac Lab 3, PhysX; see [Evaluation](#evaluation)). Mean ± standard deviation over five seeds, in %:
+The original G1 recipe (using `scripts/train.py`, 8192 environments) after 40k iterations, on the `fpm` validation suites (Isaac Lab 3, PhysX; see [Evaluation](#evaluation)). Mean ± standard deviation over five seeds, in %:
 
 | Test | Metric | Result |
 |---|---|---|
@@ -47,26 +49,26 @@ Training to 40k takes 0.82 billion simulator transitions: 15.6 h on a Quadro RTX
 
 The repository has two packages:
 
-- [`fpm/`](fpm): the foothold prediction model and the G1 locomotion environments of [foothold-prediction-model](https://github.com/leggedrobotics/foothold-prediction-model), as an Isaac Lab 3 task package with PPO training, play and the validation suites.
+- [`fpm/`](fpm): the foothold prediction model and the H1 adaptation of the G1 locomotion environments of [foothold-prediction-model](https://github.com/leggedrobotics/foothold-prediction-model), as an Isaac Lab 3 task package with PPO training, play and the validation suites.
 - [`tgi/`](tgi): the world-model training. It runs the `fpm` environment on Newton physics, and its exported policies use the `fpm` observation and checkpoint formats, so they play and are evaluated in the `fpm` environments.
 
 Tested on Linux with Isaac Lab 3.0.0 (Isaac Sim 6.1, Newton 1.6.1, PyTorch 2.11). Install [Isaac Lab 3.0](https://isaac-sim.github.io/IsaacLab/) first, then run the commands below in its Python environment (or use `<IsaacLab>/isaaclab.sh -p` in place of `python`).
 
-1. Clone the repo and install both packages (`fpm` first):
+1. From the root of this checkout, install both packages (`fpm` first):
 
    ```bash
-   git clone https://github.com/leggedrobotics/terrain-grounded-imagination
-   cd terrain-grounded-imagination
    pip install -e fpm --no-deps
    pip install -e tgi
    ```
 
-2. Convert the G1 model for Newton (once):
+2. H1 uses the included Newton USD and the calibrated files in the repository's h1_unitree_official_v1 directory. To regenerate the derived USD after an asset change, use the following command:
 
    ```bash
    cd tgi
-   python scripts/convert_g1_usd.py
+   python scripts/prepare_h1_newton_usd.py
    ```
+
+   For the original G1 experiments, run the G1 converter (scripts/convert_g1_usd.py) from the same directory and pass the --robot g1 option to TGI training.
 
 3. Check the installation with a short run through every training phase (about 10 minutes, 12 GB of GPU memory):
 
@@ -112,7 +114,7 @@ python scripts/export.py --ckpt logs/<run_name>/ckpt_100000.pt
 
 writes `logs/<run_name>/export_100000/` with `model_100000.pt` (rsl-rl 3.3.0 checkpoint layout, observation normalization baked into the actor) and `foot_model_100000.pt` (TorchScript FPM), the `fpm` formats, plus `exported/policy.onnx`, `exported/foot_model.onnx` and `exported/deploy.json`. Play it in the `fpm` environment with `python scripts/play.py --checkpoint <export dir>/model_100000.pt` from `fpm/`.
 
-A `--scan full` checkpoint exports without a foot model. Its policy reads the environment's `height_scan`, so run the `fpm` environments with `FPM_POLICY_SCAN=full` set, which swaps the policy's `foothold_scan` for `height_scan` (for example `FPM_POLICY_SCAN=full bash scripts/isaac_eval.sh ...`). `sim2sim.py` and the NumPy/ONNX controller in `tgi/deploy/` support the foothold interface only.
+A full-scan policy uses the complete torso height grid. A fixed-foothold policy uses the two bootstrap patches. The export manifest records both modes and the learned-FPM mode. FPM validation and MuJoCo select the matching interface from the manifest.
 
 ## Evaluation
 
@@ -121,7 +123,7 @@ python scripts/sim2sim.py --export_dir logs/<run_name>/export_100000 --terrains 
 bash scripts/isaac_eval.sh logs/<run_name>/export_100000/model_100000.pt 520 cuda:0
 ```
 
-`sim2sim.py` runs the exported ONNX controller in plain MuJoCo with Unitree's official G1 model, its own 500 Hz PD loop, 20 ms latency and ray-cast perception: stairs (`stairs:rise`), random blocks (`blocks:max_height`), stepping stones over a pit (`stones:gap[:size]`, `fpmstones:difficulty` for the training stones), drops (`drop:h`), and stepping out of a 2 x 2 m pit (`pit:h`). A course counts as crossed if the robot is upright and past it. `isaac_eval.sh` runs the `fpm` locomotion validation (13 terrains at difficulty 0.5, PhysX) as a quick check: 1100 steps with the startup randomization on, so its numbers are not comparable with the [results](#results), which use the full protocol below. `scripts/check.sh <ckpt>` runs both. Our sim2sim runs used MuJoCo 3.16.0; other MuJoCo versions give individual episodes that differ, so compare runs under one version.
+`sim2sim.py` runs the exported ONNX controller in plain MuJoCo with the matched H1 or G1 model, its own 500 Hz PD loop, 20 ms latency and ray-cast perception: stairs (`stairs:rise`), random blocks (`blocks:max_height`), stepping stones over a pit (`stones:gap[:size]`, `fpmstones:difficulty` for the training stones), drops (`drop:h`), and stepping out of a 2 x 2 m pit (`pit:h`). A course counts as crossed if the robot is upright and past it. `isaac_eval.sh` runs the `fpm` locomotion validation (13 terrains at difficulty 0.5, PhysX) as a quick check: 1100 steps with the startup randomization on, so its numbers are not comparable with the [results](#results), which use the full protocol below. `scripts/check.sh <ckpt>` runs both. Our sim2sim runs used MuJoCo 3.16.0; other MuJoCo versions give individual episodes that differ, so compare runs under one version.
 
 The validation suites behind the [results](#results) are in `fpm/scripts` (see [fpm/README.md](fpm/README.md)); run them from `fpm/` with `--save_results` and the startup randomization zeroed (`env.events.base_com.params.com_range.{x,y,z}=[0.0,0.0] env.events.default_joint_pos_offset.params.position_range=[0.0,0.0]`):
 
@@ -175,10 +177,10 @@ Every option is a flag of `scripts/train.py`; the defaults are the recipe. The o
 ```
 fpm/                    Isaac Lab 3 task package (see fpm/README.md)
   src/fpm/
-    tasks/locomotion/   G1 locomotion tasks: mdp terms, env and PPO configs (config/g1)
+    tasks/locomotion/   H1 and G1 locomotion tasks, MDP terms, environment and PPO configs
     terrains/           training, validation and corridor terrains
     foot_pred/          FPM network, foothold labels, supervised training
-    assets/             G1 USD and articulation config
+    assets/             articulation configs and G1 USD (calibrated H1 source at the repo root)
   scripts/              PPO train and play, validation suites
 tgi/
   src/tgi/
@@ -187,8 +189,8 @@ tgi/
     mdp/                differentiable state, rewards, kinematics, heightmap lookups, the fpm observation interface
     env/                the fpm environment on Newton, domain randomization, success-guided curriculum, terrains
     training/           options, trainer, simulator collection, optimizers, logging
-    deploy/             NumPy/ONNX controller (policy + FPM + foothold scan) and the G1 PD gains
-    assets/             G1 kinematics MJCF, Unitree's G1 MJCF for sim2sim
+    deploy/             NumPy/ONNX controller for predicted footholds, fixed footholds or a full scan
+    assets/             H1 Newton USD and the G1 MJCFs for FK and sim2sim
     policy_io.py        closed-loop execution in the simulator, checkpoint loading
   scripts/
     train.py            training entry point (options: python scripts/train.py --help)
@@ -230,6 +232,7 @@ Licensed under the MIT License (see [LICENSE](LICENSE)).
 
 Third-party files keep their original license (see [licenses/dependencies](licenses/dependencies)):
 
+- The H1 package and its derived Newton USD use the [Unitree asset license](h1_unitree_official_v1/UNITREE_LICENSE). See the [asset provenance](h1_unitree_official_v1/asset_provenance.json).
 - `fpm/src/fpm/assets/data/G1/` is the Unitree G1 (29 DoF, rev 1.0) model from [unitree_ros](https://github.com/unitreerobotics/unitree_ros), converted to USD, BSD-3-Clause.
 - `tgi/src/tgi/assets/g1_kinematics.xml` is the Unitree G1 model from [mjlab](https://github.com/mujocolab/mjlab) with the meshes removed, Apache-2.0.
 - `tgi/src/tgi/assets/unitree_g1/` is the Unitree G1 (29 DoF) MuJoCo model from [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco), BSD-3-Clause.

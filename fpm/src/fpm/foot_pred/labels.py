@@ -78,3 +78,27 @@ def foothold_labels(
     targets = compute_strictly_future_contact_positions(contact, root_pose_w, foot_pose_w, resets)
     xy_idx = [3 * i + j for i in range(num_feet) for j in (0, 1)]
     return targets[..., xy_idx]
+
+
+def future_sole_targets(contact_hist, pose_hist, reset_after):
+    """Next air-to-contact transition, expressed in the pelvis frame of the input.
+
+    reset_after[:, t] means frame t+1 belongs to a new episode. Targets past a
+    reset or the end of the recording have no label. Each foot is masked separately.
+    """
+    contact = contact_hist > 0.5
+    n_envs, n_steps, n_feet = contact.shape
+    feet = pose_hist[..., 7 : 7 + 7 * n_feet].reshape(n_envs, n_steps, n_feet, 7)[..., :3]
+    points = torch.zeros_like(feet[:, :-1])
+    valid = torch.zeros_like(contact[:, :-1])
+    next_point = torch.zeros_like(feet[:, 0])
+    seen = torch.zeros_like(contact[:, 0])
+    for t in range(n_steps - 2, -1, -1):
+        same_episode = ~reset_after[:, t].bool().unsqueeze(-1)
+        touchdown = ~contact[:, t] & contact[:, t + 1]
+        next_point = torch.where(touchdown.unsqueeze(-1), feet[:, t + 1], next_point)
+        seen = (seen | touchdown) & same_episode
+        points[:, t] = next_point
+        valid[:, t] = seen
+    xy = world_to_root(points, pose_hist[:, :-1, :7])[..., :2]
+    return xy, valid

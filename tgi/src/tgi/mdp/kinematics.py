@@ -1,6 +1,6 @@
-# 从 G1 的 MuJoCo 模型提取运动链，用 PyTorch 可微地计算双脚的位置、速度以及躯干和脚踝的位姿。
+# 从所选机器人的 MuJoCo 模型提取运动链，用 PyTorch 可微地计算双脚的位置、速度以及躯干和脚踝的位姿。
 
-"""Differentiable forward kinematics of the G1 from the MuJoCo model (foot sites and selected bodies only)."""
+"""Differentiable forward kinematics from the selected MuJoCo model (foot sites and selected bodies only)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch
 from .rotations import quat_to_mat, skew
 
 
-class G1Kinematics:
+class HumanoidKinematics:
     # 读取关节轴、父子变换和关节限位，为所需足部标记点与刚体预建从骨盆出发的运动链。
     def __init__(self, model: mujoco.MjModel, joint_names: list[str], device: str,
                  site_names=("left_foot", "right_foot"), body_names=("torso_link", "left_ankle_roll_link", "right_ankle_roll_link")):
@@ -116,3 +116,6 @@ class G1Kinematics:
                 rot_out.append(Rb)
                 bpos_out.append(x)
         return torch.stack(pos_out, -2), torch.stack(vel_out, -2), torch.stack(rot_out, -3), torch.stack(bpos_out, -2)
+
+
+G1Kinematics = HumanoidKinematics  # original public name

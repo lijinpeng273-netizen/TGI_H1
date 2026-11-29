@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING
 import torch
 from tensordict import TensorDict
 
+from fpm.h1_spec import mirror_layout
+
+_H1_PERM, _H1_SIGN = mirror_layout()
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
@@ -47,8 +51,8 @@ _JOINT_TERMS = ("joint_pos", "joint_vel", "actions")
 
 # 交换左右腿和手臂的对应关节，并按各旋转轴的方向修正符号。
 def mirror_joints(x: torch.Tensor) -> torch.Tensor:
-    sign = torch.tensor(_JOINT_SIGN, device=x.device, dtype=x.dtype)
-    return x[..., _JOINT_PERM] * sign
+    perm, signs = (_H1_PERM, _H1_SIGN) if x.shape[-1] == len(_H1_PERM) else (_JOINT_PERM, _JOINT_SIGN)
+    return x[..., perm] * x.new_tensor(signs)
 
 
 # 按传感器尺寸把完整扫描还原为二维网格，沿左右方向翻转后重新展平。
@@ -97,7 +101,7 @@ def _mirror_group(env: ManagerBasedRLEnv, obs: torch.Tensor, group: str) -> torc
 
 
 # 沿批次维度拼接原始样本和镜像样本，让策略能从同一段运动学习两侧对应的动作。
-def g1_symmetry_augmentation(
+def locomotion_symmetry_augmentation(
     env, obs: TensorDict | None, actions: torch.Tensor | None = None
 ) -> tuple[TensorDict | None, torch.Tensor | None]:
     env = env.unwrapped
@@ -111,3 +115,7 @@ def g1_symmetry_augmentation(
         mirrored = _mirror_group(env, tensor, key) if key in ("policy", "critic") else tensor
         aug[key] = torch.cat([tensor, mirrored], dim=0)
     return TensorDict(aug, batch_size=[2 * batch], device=obs.device), actions_aug
+
+
+g1_symmetry_augmentation = locomotion_symmetry_augmentation
+h1_symmetry_augmentation = locomotion_symmetry_augmentation

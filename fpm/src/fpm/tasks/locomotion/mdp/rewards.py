@@ -40,8 +40,14 @@ def upright_posture(
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     target_height: float = 0.72,
     std: float = 0.06,
+    sole_offset: tuple | None = None,
 ) -> torch.Tensor:
     asset = env.scene[asset_cfg.name]
-    lowest_foot_z = asset.data.body_pos_w.torch[:, asset_cfg.body_ids, 2].min(dim=1).values
+    if sole_offset is None:
+        points = asset.data.body_pos_w.torch[:, asset_cfg.body_ids]
+    else:
+        from .observations import sole_positions
+        points, _ = sole_positions(env, asset_cfg, sole_offset)
+    lowest_foot_z = points[..., 2].amin(dim=1)
     deficit = (target_height - (asset.data.root_pos_w.torch[:, 2] - lowest_foot_z)).clamp(min=0.0)
     return torch.exp(-torch.square(deficit) / std**2)

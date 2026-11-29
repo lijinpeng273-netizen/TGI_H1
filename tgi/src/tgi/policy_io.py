@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import torch
 
+from .robot import get_robot, checkpoint_robot
 from .foot_pred import FootholdPredictor
-from .mdp import MDP, G1Kinematics, RewardCfg, TerrainFeatures
-from .mdp.interface import (BOOTSTRAP_FOOTHOLDS, FOOTHOLD_SCAN_DIM, FULL_SCAN_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT,
+from .world_model import Policy
+from .mdp import MDP, HumanoidKinematics, RewardCfg, TerrainFeatures
+from .mdp.interface import (BOOTSTRAP_FOOTHOLDS, FOOTHOLD_SCAN_DIM, FULL_SCAN_DIM, XY_DRIFT, Z_DRIFT,
                              FootholdScan, FullHeightScan)  # fmt: skip
 
 # policy perception: "foothold" (FPM foothold patches) or "full" (whole height scan)
@@ -24,10 +26,9 @@ def set_scan_mode(mode: str):
 # 返回当前地形感知模式对应的观测长度。
 def scan_dim() -> int:
     return FULL_SCAN_DIM if SCAN["mode"] == "full" else FOOTHOLD_SCAN_DIM
-from .world_model import Policy
 
 
-# 从仿真网格生成高度图及支撑分数，连接 G1 运动学、动作约定和所选扫描方式。
+# 从仿真网格生成高度图及支撑分数，连接所选机器人的运动学、动作约定和所选扫描方式。
 def build_mdp(sim, device: str, reward_cfg: RewardCfg | None = None, field_window: float = 0.5,
               field_hole: float = 0.25, hm_res: float = 0.04, hm_exact: bool = False) -> MDP:
     """Terrain mesh -> heightmap (+ support field), MJCF kinematics, MJCF-ordered limits."""
@@ -35,16 +36,17 @@ def build_mdp(sim, device: str, reward_cfg: RewardCfg | None = None, field_windo
     hm.exact_support = hm_exact
     hm.build_support_field(window=field_window, hole_depth=field_hole)
     lo, hi = sim.soft_limits
-    terrain = TerrainFeatures(hm, device)
-    kin = G1Kinematics(sim.kin_model, sim.joint_names, device)
-    mdp = MDP(kin, terrain, sim.default_q, sim.joint_names, lo, hi, sim.action_scale, reward_cfg or RewardCfg())
+    spec = sim.spec
+    terrain = TerrainFeatures(hm, device, spec.sole_x, spec.sole_y, spec.nominal_height)
+    kin = HumanoidKinematics(sim.kin_model, sim.joint_names, device, body_names=("torso_link", *spec.feet))
+    mdp = MDP(kin, terrain, sim.default_q, sim.joint_names, lo, hi, sim.action_scale, reward_cfg or RewardCfg(), spec.joints)
     mdp.scan = FullHeightScan(hm, device) if SCAN["mode"] == "full" else FootholdScan(hm, device)
     return mdp
 
 
 # 为每个环境复制机身下方的两个固定脚点，供预测器启用前使用。
-def bootstrap_footholds(n: int, device: str) -> torch.Tensor:
-    return torch.tensor(BOOTSTRAP_FOOTHOLDS, device=device).expand(n, 2, 2)
+def bootstrap_footholds(n: int, device: str, points=BOOTSTRAP_FOOTHOLDS) -> torch.Tensor:
+    return torch.tensor(points, device=device).expand(n, 2, 2)
 
 
 # 把骨盆和躯干位姿、脚点及漂移传给选定的扫描器，生成策略的地形观测。
@@ -53,8 +55,9 @@ def perceive(mdp: MDP, S, K, fh, xy_drift=None, z_drift=None, noise: bool = True
 
 
 # 构建单帧本体感觉加当前扫描模式的策略网络。
-def make_policy(device: str) -> Policy:
-    return Policy(PROPRIO_DIM, hist=1, extra_dim=scan_dim()).to(device)
+def make_policy(device: str, robot="g1") -> Policy:
+    spec = get_robot(robot)
+    return Policy(spec.proprio, hist=1, extra_dim=scan_dim(), n_joints=spec.n).to(device)
 
 
 class SimRunner:
@@ -65,7 +68,7 @@ class SimRunner:
         self.use_fpm_model = fpm is not None
         self.xy_drift = torch.zeros(sim.N, 2, device=dev)
         self.z_drift = torch.zeros(sim.N, device=dev)
-        self.footholds = bootstrap_footholds(sim.N, dev).clone()
+        self.footholds = bootstrap_footholds(sim.N, dev, sim.spec.footholds).clone()
         self.vis = None
 
     # 启用观测噪声时，为指定环境重新采样水平和垂直漂移。
@@ -89,7 +92,7 @@ class SimRunner:
         if self.fpm is not None and self.use_fpm_model:
             fh = self.fpm(mdp.system_state(S, cmd))
         else:
-            fh = bootstrap_footholds(sim.N, sim.device)
+            fh = bootstrap_footholds(sim.N, sim.device, sim.spec.footholds)
         self.footholds = fh
         K = mdp.context(S)
         extra, pts, hz = perceive(mdp, S, K, fh, self.xy_drift, self.z_drift, self.noise, return_points=True)
@@ -111,18 +114,21 @@ class Bundle:
     def __init__(self, ck: dict, device: str):
         self.ck, self.args = ck, ck["args"]
         set_scan_mode(self.args.get("scan", "foothold"))
-        self.pi = make_policy(device)
+        self.spec = checkpoint_robot(ck)
+        self.pi = make_policy(device, self.spec.name)
         self.pi.load_state_dict(ck["pi"])
         self.pi.eval()
         self.fpm = None
         if ck.get("fpm") is not None:
-            self.fpm = FootholdPredictor().to(device)
+            self.fpm = FootholdPredictor(self.spec.system).to(device)
             self.fpm.load_state_dict(ck["fpm"])
             self.fpm.eval()
         self.device = device
 
     # 按训练时的地形参数为指定仿真器构建执行器，恢复保存时的落点预测启用状态。
     def make_runner(self, sim, noise: bool = True):
+        if sim.spec.name != self.spec.name:
+            raise ValueError(f"{self.spec.name} policy cannot run a {sim.spec.name} simulation")
         a = self.args
         mdp = build_mdp(sim, self.device, field_window=a.get("field_window", 0.5), field_hole=a.get("field_hole", 0.25),
                         hm_res=a.get("hm_res", 0.04), hm_exact=bool(a.get("hm_exact", 0)))

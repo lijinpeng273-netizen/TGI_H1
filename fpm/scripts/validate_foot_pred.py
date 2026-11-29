@@ -8,7 +8,7 @@ import sys
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--task", type=str, default="FPM-G1-Validate-FootPred-v0")
+parser.add_argument("--task", type=str, default="FPM-H1-Validate-FootPred-v0")
 parser.add_argument("--checkpoint", type=str, required=True)
 parser.add_argument("--num_envs", type=int, default=None)
 parser.add_argument("--num_steps", type=int, default=1100)
@@ -26,6 +26,7 @@ from common import make_env_and_policy, terrain_column
 from common import hydra_task_config
 
 from fpm.foot_pred import compute_strictly_future_contact_positions
+from fpm.foot_pred.labels import future_sole_targets
 from fpm.tasks.locomotion.mdp import current_foot_model
 from fpm.terrains import LOCOMOTION_TERRAIN_CATEGORY, LOCOMOTION_TERRAIN_NAMES
 
@@ -56,17 +57,23 @@ def main(env_cfg, agent_cfg):
             print(f"[INFO] step {step + 1}/{args_cli.num_steps}")
 
     pred = torch.stack(preds, dim=1)[:, :-1]
-    contact = torch.stack(contacts, dim=1)[:, 1:]
-    pose = torch.stack(poses, dim=1)[:, 1:]
-    reset = torch.stack(resets, dim=1)[:, :-1]
+    contact = torch.stack(contacts, dim=1)
+    pose = torch.stack(poses, dim=1)
+    reset = torch.stack(resets, dim=1).reshape(u.num_envs, -1).bool()
     terrain = torch.stack(terrains, dim=1)[:, :-1]
-    target = compute_strictly_future_contact_positions(contact, pose[..., :7], pose[..., 7:21], reset)
-
-    err = torch.cat(
-        [torch.norm(pred[..., 0, :] - target[..., 0:2], dim=-1), torch.norm(pred[..., 1, :] - target[..., 3:5], dim=-1)]
-    )
-    stance = torch.cat([contact[..., 0], contact[..., 1]]) > 0.5
-    valid = torch.cat([reset, reset]) < 0.5
+    if args_cli.task.startswith("FPM-H1-"):
+        # Frames are captured after step() has reset the just-finished environments.
+        target, valid = future_sole_targets(contact, pose, reset[:, 1:])
+        phase_contact = contact[:, :-1]
+    else:
+        phase_contact = contact[:, 1:]
+        xyz = compute_strictly_future_contact_positions(phase_contact, pose[:, 1:, :7], pose[:, 1:, 7:21], reset[:, :-1])
+        target = xyz.reshape(*pred.shape[:-1], 3)[..., :2]
+        valid = (~reset[:, :-1]).unsqueeze(-1).expand_as(phase_contact)
+    per_foot = torch.linalg.vector_norm(pred - target, dim=-1)
+    err = torch.cat(per_foot.unbind(dim=-1))
+    stance = torch.cat(phase_contact.unbind(dim=-1)) > 0.5
+    valid = torch.cat(valid.unbind(dim=-1))
     terrain = torch.cat([terrain, terrain])
 
     groups = {

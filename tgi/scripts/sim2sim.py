@@ -1,6 +1,6 @@
-# 在独立的 MuJoCo 场景中检验导出的 G1 控制器。脚本构造不同地形，模拟执行延迟与关节控制，按地形报告存活率和通过率。
+# 在独立的 MuJoCo 场景中检验导出的机器人控制器。脚本构造不同地形，模拟执行延迟与关节控制，按地形报告存活率和通过率。
 
-"""Sim-to-sim courses for an exported controller in plain MuJoCo with Unitree's official G1 model.
+"""Sim-to-sim courses for an exported controller in plain MuJoCo with the model named in its deployment manifest.
 
 Own 500 Hz PD loop, actuation latency, ONNX inference and ray-cast perception. Courses (``--terrains``): flat,
 ``stairs:rise``, ``blocks:max_height``, ``stones:gap[:size]``, ``fpmstones:difficulty``, ``drop:h``, ``pit:h``,
@@ -14,21 +14,22 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from multiprocessing import Pool
 
 import mujoco
 import numpy as np
 
-from tgi.constants import UNITREE_SCENE as SCENE
+from tgi.robot import get_robot
 from tgi.deploy.controller import Controller
 from tgi.env.terrains import stone_rects
 
-TERRAIN_GROUP = 2
+TERRAIN_GROUP = 5  # H1 visual meshes use group 2 and collision meshes use group 3.
 
 
-# 在 G1 场景中按参数添加楼梯、踏脚石、坑等地形，编译成以 2 毫秒为物理步长的模型。
-def build_model(terrain: str, seed: int = 0) -> mujoco.MjModel:
-    spec = mujoco.MjSpec.from_file(SCENE)
+# 在所选机器人场景中按参数添加楼梯、踏脚石、坑等地形，编译成以 2 毫秒为物理步长的模型。
+def build_model(terrain: str, seed: int = 0, robot: str = "g1") -> mujoco.MjModel:
+    spec = mujoco.MjSpec.from_file(str(get_robot(robot).scene))
     for g in spec.worldbody.geoms:
         if g.type == mujoco.mjtGeom.mjGEOM_PLANE:
             g.group = TERRAIN_GROUP
@@ -102,6 +103,8 @@ def build_model(terrain: str, seed: int = 0) -> mujoco.MjModel:
         g.group = TERRAIN_GROUP
         box(5.0 + 20.0, 0, top / 2, 20.0, 5.0, top / 2)
     m = spec.compile()
+    if np.any((m.geom_bodyid != 0) & (m.geom_group == TERRAIN_GROUP)):
+        raise ValueError("A robot geom occupies the reserved terrain ray group")
     m.opt.timestep = 0.002
     return m
 
@@ -125,12 +128,17 @@ class SimController:
             dist = mujoco.mj_ray(m, d, np.array([x, y, 10.0]), np.array([0, 0, -1.0]), gg, 1, -1, gid)
             return 10.0 - dist if dist >= 0 else -1.0
 
+        self.height_at = height_at
         self.c = Controller(run_dir, height_at, rng if noise else None)
         self.cfg = self.c.cfg
         names = self.c.names
         self.qadr = [m.jnt_qposadr[m.joint(j).id] for j in names]
         self.vadr = [m.jnt_dofadr[m.joint(j).id] for j in names]
-        self.act = [[a for a in range(m.nu) if m.actuator_trnid[a, 0] == m.joint(j).id][0] for j in names]
+        motors = [np.flatnonzero((m.actuator_trnid[:, 0] == m.joint(n).id) &
+                                 (m.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT)) for n in names]
+        if any(len(ids) != 1 for ids in motors):
+            raise ValueError("Each commanded hinge must have exactly one joint actuator")
+        self.act = [int(ids[0]) for ids in motors]
         self.kp, self.kd, self.eff, self.q0 = self.c.kp, self.c.kd, self.c.eff, self.c.q0
 
     # 提供最近一个控制周期的落点采样位置和地面高度，供渲染使用。
@@ -176,6 +184,24 @@ def draw_perception(scn, vis, rng_h: float = 0.25):
 
 
 # 运行一个回合，在每个物理子步按延迟后的目标计算 PD 力矩，记录存活、位移和指令跟踪误差。
+def robot_for_export(export_dir):
+    with open(os.path.join(export_dir, "exported", "deploy.json")) as f:
+        return get_robot(json.load(f).get("robot", "g1"))
+
+
+def reset_on_terrain(m, d, ctl):
+    spec = ctl.c.spec
+    if spec.name == "h1":
+        mujoco.mj_resetDataKeyframe(m, d, m.key("home").id)
+    d.qpos[3:7] = [1., 0., 0., 0.]
+    d.qpos[ctl.qadr] = ctl.q0
+    mujoco.mj_forward(m, d)
+    ground = ctl.height_at(*d.qpos[:2])
+    d.qpos[2] = ground + (spec.nominal_height if spec.name == "h1" else 0.80)
+    mujoco.mj_forward(m, d)
+    return ground
+
+
 def run_episode(job):
     export_dir, terrain, cmd, seconds, latency, push, seed, noise = job[:8]
     video = job[8] if len(job) > 8 else None
@@ -183,21 +209,18 @@ def run_episode(job):
     if video:
         renderer = None  # created after the model below
     rng = np.random.default_rng(seed)
-    m = build_model(terrain, seed)
+    spec = robot_for_export(export_dir)
+    m = build_model(terrain, seed, spec.name)
     d = mujoco.MjData(m)
     ctl = SimController(export_dir, m, d, rng, noise)
-    lift = 0.5 if "stones" in terrain else (float(terrain.split(":")[1]) if terrain.startswith("drop:") else 0.15 if terrain == "drop" else 0.0)
-    d.qpos[2] = 0.80 + lift
-    d.qpos[3:7] = [1, 0, 0, 0]
-    d.qpos[ctl.qadr] = ctl.q0
-    mujoco.mj_forward(m, d)
+    spawn_surface = reset_on_terrain(m, d, ctl)
     n_sub = int(round(ctl.cfg["control_dt"] / m.opt.timestep))
     lat_sub = int(round(latency / m.opt.timestep))
     target = ctl.q0.copy()
     pending = []  # (apply_at_substep, target)
     errs, wz_errs, alive, k = [], [], True, 0
     waist_yaw, torso_rel_yaw = [], []
-    wy_adr = m.jnt_qposadr[m.joint("waist_yaw_joint").id]
+    wy_adr = m.jnt_qposadr[m.joint(spec.waist).id]
     torso_id = m.body("torso_link").id
     steps = int(seconds / ctl.cfg["control_dt"])
     x0 = d.qpos[0]
@@ -230,8 +253,15 @@ def run_episode(job):
             draw_perception(renderer.scene, vis)
             frames.append(renderer.render())
         R = d.xmat[1].reshape(3, 3)
-        if R[2, 2] < math.cos(math.radians(70)) or d.qpos[2] < 0.35 + (0 if terrain == "flat" else -10) or (
-                "stones" in terrain and d.qpos[2] < 0.75):  # fell into the pit
+        if spec.name == "h1":
+            ground = ctl.height_at(*d.qpos[:2])
+            low = d.qpos[2] - ground < ctl.cfg.get("term_height", 0.3)
+            in_pit = "stones" in terrain and d.qpos[2] < spawn_surface + 0.55 * spec.nominal_height
+            fallen = R[2, 2] < math.cos(ctl.cfg.get("term_angle", 0.7)) or low or in_pit
+        else:
+            fallen = (R[2, 2] < math.cos(math.radians(70)) or (terrain == "flat" and d.qpos[2] < 0.35)
+                      or ("stones" in terrain and d.qpos[2] < 0.75))
+        if fallen:
             alive = False
             break
         if t > 50:
@@ -244,7 +274,7 @@ def run_episode(job):
         import mediapy
 
         mediapy.write_video(video, frames, fps=int(round(1 / (2 * ctl.cfg["control_dt"]))))
-    return {"terrain": terrain, "cmd": list(cmd), "alive": alive, "t": t * ctl.cfg["control_dt"],
+    return {"terrain": terrain, "robot": spec.name, "ground_z": ctl.height_at(*d.qpos[:2]), "cmd": list(cmd), "alive": alive, "t": t * ctl.cfg["control_dt"],
             "lin_err": float(np.mean(errs)) if errs else float("nan"), "yaw_err": float(np.mean(wz_errs)) if wz_errs else float("nan"),
             "dist_x": float(d.qpos[0] - x0), "y": float(d.qpos[1]), "z": float(d.qpos[2]),
             "waist_yaw_mean": float(np.mean(waist_yaw)) if waist_yaw else float("nan"),
@@ -290,6 +320,10 @@ def main():
     def crossed(x):
         t = x["terrain"]
         h = float(t.split(":")[1]) if ":" in t else 0.10
+        if t.startswith("stairs") and x["robot"] == "h1":
+            return x["alive"] and x["dist_x"] >= 1.5 + 7*0.35 and x["ground_z"] >= 8*h - 1e-4
+        if "stones" in t and x["robot"] == "h1":
+            return x["alive"] and x["dist_x"] > 6.5 and x["ground_z"] >= 0.5 - 1e-4
         if t.startswith("stairs"):
             return x["alive"] and x["z"] > 8 * h + 0.5  # on the plateau
         if t.startswith("blocks"):

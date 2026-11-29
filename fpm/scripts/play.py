@@ -6,7 +6,7 @@ import sys
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--task", type=str, default="FPM-G1-Play-v0")
+parser.add_argument("--task", type=str, default="FPM-H1-Play-v0")
 parser.add_argument("--checkpoint", type=str, default=None, help="Defaults to the latest run in logs/, else the demo policy.")
 parser.add_argument("--num_envs", type=int, default=None)
 parser.add_argument("--video", action="store_true")
@@ -36,7 +36,7 @@ import isaaclab.sim as sim_utils
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 from isaaclab.utils.math import quat_apply
 from isaaclab_rl.rsl_rl import handle_deprecated_rsl_rl_cfg
-from common import hydra_task_config, is_legacy_checkpoint, load_actor_module
+from common import apply_export_interface, hydra_task_config, is_legacy_checkpoint, load_actor_module
 
 import fpm.tasks  # noqa: F401  (registers the tasks)
 from fpm.foot_pred import latest_foot_model
@@ -103,12 +103,17 @@ def resolve_checkpoint(experiment_name: str) -> str:
         checkpoint = latest_checkpoint(run)
         if checkpoint:
             return checkpoint
-    return latest_checkpoint(DEMO_DIR)
+    if args_cli.task.startswith("FPM-G1-") and os.path.isdir(DEMO_DIR):
+        demo = latest_checkpoint(DEMO_DIR)
+        if demo:
+            return demo
+    raise FileNotFoundError(f"No {args_cli.task} policy in logs/rsl_rl/{experiment_name}; pass --checkpoint")
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg, agent_cfg):
     checkpoint = resolve_checkpoint(agent_cfg.experiment_name)
+    apply_export_interface(args_cli.task, env_cfg, checkpoint)
     run_dir = os.path.dirname(os.path.abspath(checkpoint))
     env_cfg.log_dir = run_dir
     env_cfg.load_run_dir = run_dir
@@ -157,7 +162,7 @@ def main(env_cfg, agent_cfg):
             Se2GamepadCfg(v_x_sensitivity=1.0, v_y_sensitivity=0.5, omega_z_sensitivity=1.0, sim_device=u.device)
         )
     markers = None
-    if args_cli.show_footholds:
+    if args_cli.show_footholds and env_cfg.observations.policy.foothold_scan is not None:
         markers = VisualizationMarkers(
             VisualizationMarkersCfg(
                 prim_path="/Visuals/PredictedFootholds",

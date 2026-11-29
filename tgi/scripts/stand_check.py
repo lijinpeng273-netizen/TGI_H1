@@ -10,23 +10,21 @@ import argparse
 import mujoco
 import numpy as np
 
-from sim2sim import SimController, build_model
+from sim2sim import SimController, build_model, reset_on_terrain, robot_for_export
 
 SETTLE, STAND = 1.0, 8.0
 
 
 def run(export_dir: str, seed: int, walk_s: float):
     rng = np.random.default_rng(seed)
-    m = build_model("flat", seed)
+    spec = robot_for_export(export_dir)
+    m = build_model("flat", seed, spec.name)
     d = mujoco.MjData(m)
     ctl = SimController(export_dir, m, d, rng, True)
-    d.qpos[2] = 0.80
-    d.qpos[3:7] = [1, 0, 0, 0]
-    d.qpos[ctl.qadr] = ctl.q0
-    mujoco.mj_forward(m, d)
+    reset_on_terrain(m, d, ctl)
     dt = ctl.cfg["control_dt"]
     n_sub, lat = int(round(dt / m.opt.timestep)), int(round(0.02 / m.opt.timestep))
-    feet = [m.body(n).id for n in ("left_ankle_roll_link", "right_ankle_roll_link")]
+    feet = [m.body(n).id for n in spec.feet]
     target, pending, k = ctl.q0.copy(), [], 0
     z0, up_prev, steps, air = None, np.zeros(2, bool), 0, 0
     for t in range(int((walk_s + STAND) / dt)):
@@ -43,7 +41,12 @@ def run(export_dir: str, seed: int, walk_s: float):
             continue
         z = d.xpos[feet][:, 2]
         z0 = z.copy() if z0 is None else z0
-        up = z - z0 > 0.02
+        if spec.name == "h1":
+            offset = np.asarray(ctl.cfg["sole_offset"])
+            sole = d.xpos[feet] + (d.xmat[feet].reshape(2,3,3) @ offset)
+            up = sole[:, 2] - np.array([ctl.height_at(x, y) for x, y in sole[:, :2]]) > 0.02
+        else:
+            up = z - z0 > 0.02
         steps += int((up & ~up_prev).sum())
         air += int(up.any())
         up_prev = up

@@ -2,7 +2,7 @@
 
 """TGI's continually trained FPM: the FPM network (``fpm.foot_pred``) with a running input normalizer.
 
-Input: the 70-dim ``system_state``; output: the next touchdown (x, y) of both feet in the pelvis frame.
+Input: the robot-specific ``system_state``; output: the next touchdown (x, y) of both feet in the pelvis frame.
 """
 
 from __future__ import annotations
@@ -26,12 +26,12 @@ class FootholdPredictor(nn.Module):
 
     # 归一化系统状态，将网络输出整理成每只脚一对骨盆坐标系中的 x、y。
     def forward(self, state: torch.Tensor) -> torch.Tensor:
-        """(..., 70) -> (..., 2, 2) footholds in the root frame."""
+        """(..., input_dim) -> (..., 2, 2) footholds in the root frame."""
         return self.net(self.norm(state)).view(*state.shape[:-1], 2, 2)
 
     # 复制网络权重与当前均值、标准差，构造 FPM 环境能直接使用的推理模型。
     def exportable(self) -> NormalizedFootPredictor:
-        """The base env's foot-model format: (B, 70) or (B, 1, 70) -> (B, 4), normalization included."""
+        """The base env's foot-model format: (B, input_dim) or (B, 1, input_dim) -> (B, 4), normalization included."""
         fp = FootPredictor(self.in_dim, 4, self.hidden)
         fp.net.load_state_dict(self.net.state_dict())
         return NormalizedFootPredictor(fp, self.norm.mean.clone(), self.norm.std().clone()).eval()

@@ -6,25 +6,31 @@ from __future__ import annotations
 
 import torch
 
-from ..constants import NUM_J, STATE_DIM, XI_DIM
+from ..constants import NUM_J
 
-FIELDS = {
-    "s": (STATE_DIM, torch.float32),
-    "s1": (STATE_DIM, torch.float32),
-    "a": (NUM_J, torch.float32),
-    "a_prev": (NUM_J, torch.float32),
-    "c1": (2, torch.float32),
-    "cmd": (3, torch.float32),
-    "xi": (XI_DIM, torch.float32),
-    "ep_step": ((), torch.int32),
-    "done": ((), torch.bool),
-}
+def replay_fields(n_joints):
+    state_dim = 13 + 2 * n_joints
+    return {
+        "s": (state_dim, torch.float32),
+        "s1": (state_dim, torch.float32),
+        "a": (n_joints, torch.float32),
+        "a_prev": (n_joints, torch.float32),
+        "c1": (2, torch.float32),
+        "cmd": (3, torch.float32),
+        "xi": (9 + n_joints, torch.float32),
+        "ep_step": ((), torch.int32),
+        "done": ((), torch.bool),
+    }
+
+
+FIELDS = replay_fields(NUM_J)  # legacy G1 interface
 
 
 class ReplayBuffer:
     # 预分配状态、动作、接触等字段，并为每个物理行保存能识别覆盖的写入序号。
-    def __init__(self, T: int, N: int, device: str, extra_fields: dict | None = None):
-        self.fields = dict(FIELDS, **(extra_fields or {}))
+    def __init__(self, T: int, N: int, device: str, extra_fields: dict | None = None, n_joints: int = NUM_J):
+        self.fields = replay_fields(n_joints)
+        self.fields.update(extra_fields or {})
         self.T, self.N, self.device = T, N, device
         self.data = {}
         for k, (shape, dt) in self.fields.items():

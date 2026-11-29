@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fpm"
 version = "1.1.0"
-description = "Foothold prediction model and G1 locomotion environments (Watch Your Step) for Isaac Lab 3"
+description = "Foothold prediction model and H1/G1 locomotion environments (Watch Your Step) for Isaac Lab 3"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

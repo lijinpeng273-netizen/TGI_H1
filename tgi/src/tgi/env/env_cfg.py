@@ -1,6 +1,6 @@
-# 把 FPM 的 G1 任务改配为使用 Newton 的 TGI 数据采集环境，调整训练地形组成，并让关节目标可延迟若干物理子步生效。
+# 把所选机器人的 FPM 任务改配为使用 Newton 的 TGI 数据采集环境，调整训练地形组成，并让关节目标可延迟若干物理子步生效。
 
-"""The base G1 env configured for world-model training on Newton: terrains, robot USD and lagged actions
+"""The selected locomotion environment configured for world-model training on Newton: terrains, robot USD and lagged actions
 (domain randomization is applied by ``tgi.env.sim``).
 """
 
@@ -54,25 +54,34 @@ def isaac_terrains_cfg(stones_share: float = 0.6, num_cols: int = 30, pit_step: 
     return cfg
 
 
-# 选择 Newton 物理和对应 G1 资产，接入训练地形、延迟动作和额外终止判据，由 TGI 自行构造策略观测。
+# 选择 Newton 物理和对应机器人资产，接入训练地形、延迟动作和额外终止判据，由 TGI 自行构造策略观测。
 def make_isaac_env_cfg(num_envs: int, seed: int = 0, stones_share: float = 0.6, episode_s: float = 20.0,
-                       pit_step: float = 0.0):
+                       pit_step: float = 0.0, robot: str = "g1"):
     from isaaclab.envs.mdp.actions.actions_cfg import JointPositionActionCfg
     from isaaclab.managers import ObservationGroupCfg, ObservationTermCfg, TerminationTermCfg
     from isaaclab.utils import configclass
     from isaaclab_tasks.core.velocity.velocity_env_cfg import RoughPhysicsCfg
 
     import fpm.tasks.locomotion.mdp as fmdp
-    from fpm.tasks.locomotion.config.g1.env_cfg import FpmEnvCfg
-
-    cfg = FpmEnvCfg()
+    if robot == "h1":
+        from fpm import h1_spec
+        from fpm.tasks.locomotion.config.h1.env_cfg import H1EnvCfg
+        cfg = H1EnvCfg()
+        usd = str(h1_spec.checked_newton_usd())
+    elif robot == "g1":
+        from fpm.tasks.locomotion.config.g1.env_cfg import FpmEnvCfg
+        cfg = FpmEnvCfg()
+        usd = G1_NEWTON_USD
+    else:
+        raise ValueError(f"Unknown robot {robot!r}")
     cfg.scene.num_envs = num_envs
     cfg.seed = seed
     cfg.episode_length_s = episode_s
     cfg.sim.physics = RoughPhysicsCfg().newton_mjwarp
-    # the base env's G1, with collision on the capsules (scripts/convert_g1_usd.py)
-    assert os.path.exists(G1_NEWTON_USD), f"{G1_NEWTON_USD} missing: run scripts/convert_g1_usd.py once (README)"
-    cfg.scene.robot = cfg.scene.robot.replace(spawn=cfg.scene.robot.spawn.replace(usd_path=G1_NEWTON_USD))
+    # G1 uses its converted collision geometry. H1 uses the calibrated joint-axis attributes.
+    if not os.path.isfile(usd):
+        raise FileNotFoundError(f"Missing {robot} Newton USD: {usd}")
+    cfg.scene.robot = cfg.scene.robot.replace(spawn=cfg.scene.robot.spawn.replace(usd_path=usd))
     cfg.scene.terrain.terrain_generator = isaac_terrains_cfg(stones_share, pit_step=pit_step)
     cfg.scene.terrain.max_init_terrain_level = None
     # keep the torso height scanner: Newton's contact sensor needs it
@@ -92,7 +101,8 @@ def make_isaac_env_cfg(num_envs: int, seed: int = 0, stones_share: float = 0.6, 
 
     cfg.observations = _Obs()
     cfg.actions.joint_pos = JointPositionActionCfg(class_type=_lagged_action_cls(), asset_name="robot",
-                                                   joint_names=[".*"], scale=0.25, use_default_offset=True)
+                                                   joint_names=cfg.actions.joint_pos.joint_names, scale=cfg.actions.joint_pos.scale,
+                                                   preserve_order=cfg.actions.joint_pos.preserve_order, use_default_offset=True)
     cfg.terminations.wm_extra = TerminationTermCfg(func=_extra_termination)
     return cfg
 

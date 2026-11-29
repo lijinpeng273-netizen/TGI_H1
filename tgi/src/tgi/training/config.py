@@ -16,7 +16,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 
 # 按训练环节注册命令行参数。wm_window 控制动力学拟合长度，horizon 控制策略计算回报时向前想象的长度。
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Terrain Grounded Imagination: train a G1 locomotion policy through a world model.")
+    p = argparse.ArgumentParser(description="Terrain Grounded Imagination: train a humanoid locomotion policy through a world model.")
 
     g = p.add_argument_group("run")
     g.add_argument("--log_dir", type=str, default=None, help="output directory (default: logs/<date_time>)")
@@ -35,6 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="quick background course check (about 30 s, CPU), a multiple of --ckpt_every; 0 = off")
 
     g = p.add_argument_group("simulator and curriculum")
+    g.add_argument("--robot", choices=("h1", "g1"), default="h1")
+    g.add_argument("--fixed_dynamics", action="store_true", help="H1: keep calibrated dynamics, zero encoder bias, lag and pushes")
     g.add_argument("--num_envs", type=int, default=8192, help="8192 need about 20 GB; 4096 fit in 10.5 GB")
     g.add_argument("--utd", type=float, default=0.4, help="updates per vectorized simulator step")
     g.add_argument("--buffer_steps", type=int, default=200, help="replay capacity: buffer_steps x num_envs transitions")

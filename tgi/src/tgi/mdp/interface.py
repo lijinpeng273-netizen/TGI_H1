@@ -1,12 +1,12 @@
 # 在 TGI 中复现 FPM 环境的观测布局和关节顺序。
-# 默认策略读 99 维本体感觉，加上左右落点坐标与两个 7×7 高度窗口，共 201 维。
+# H1 的 69 维本体感觉与 102 维落点地形组成 171 维策略输入。
 
-"""Observation and action conventions of the fpm G1 env, so exported policies play there.
+"""Observation and action conventions of the fpm locomotion tasks, so exported policies play there.
 
-* joint order: Isaac Lab breadth-first (``ISAAC_JOINTS``); action: ``q_target = q0 + 0.25 a``;
-* policy observation (201): base_lin_vel, 0.2 base_ang_vel, projected_gravity, command, joint_pos - q0,
+* joint order: named H1 policy joints, or legacy G1 breadth-first (``ISAAC_JOINTS``); action: ``q_target = q0 + 0.25 a``;
+* policy observation (H1 171, G1 201): base_lin_vel, 0.2 base_ang_vel, projected_gravity, command, joint_pos - q0,
   0.05 joint_vel, last_action, foothold_scan (2 x (2 + 7 x 7)); noise before scaling;
-* FPM input ``system_state`` (70) -> next footholds (x, y) of both feet in the pelvis frame;
+* FPM input ``system_state`` (H1 50, G1 70) -> next footholds (x, y) of both feet in the pelvis frame;
 * foothold_scan: 7 x 7 nodes around each foothold on the torso's yaw-aligned 1.6 x 1.0 m grid (0.05 m),
   ``clip(torso_z - terrain_z - 0.5, -1, 1)``.
 """
@@ -14,24 +14,11 @@
 from __future__ import annotations
 
 import torch
+from fpm.h1_spec import mirror_layout
 
 from .rotations import yaw_mat
 
-ISAAC_JOINTS = [
-    "left_hip_pitch_joint", "right_hip_pitch_joint", "waist_yaw_joint",
-    "left_hip_roll_joint", "right_hip_roll_joint", "waist_roll_joint",
-    "left_hip_yaw_joint", "right_hip_yaw_joint", "waist_pitch_joint",
-    "left_knee_joint", "right_knee_joint",
-    "left_shoulder_pitch_joint", "right_shoulder_pitch_joint",
-    "left_ankle_pitch_joint", "right_ankle_pitch_joint",
-    "left_shoulder_roll_joint", "right_shoulder_roll_joint",
-    "left_ankle_roll_joint", "right_ankle_roll_joint",
-    "left_shoulder_yaw_joint", "right_shoulder_yaw_joint",
-    "left_elbow_joint", "right_elbow_joint",
-    "left_wrist_roll_joint", "right_wrist_roll_joint",
-    "left_wrist_pitch_joint", "right_wrist_pitch_joint",
-    "left_wrist_yaw_joint", "right_wrist_yaw_joint",
-]  # fmt: skip
+from ..constants import ISAAC_JOINTS, BOOTSTRAP_FOOTHOLDS
 
 DEFAULT_POSE = {  # the base env's default joint positions (q0)
     ".*_hip_pitch_joint": -0.18,
@@ -57,7 +44,6 @@ FOOTHOLD_SCAN_DIM = 2 * (2 + PATCH_N**2)
 FULL_SCAN_NX, FULL_SCAN_NY = int(round(SCAN_SIZE[0] / SCAN_RES)) + 1, int(round(SCAN_SIZE[1] / SCAN_RES)) + 1
 FULL_SCAN_DIM = FULL_SCAN_NX * FULL_SCAN_NY
 POLICY_OBS_DIM = PROPRIO_DIM + FOOTHOLD_SCAN_DIM
-BOOTSTRAP_FOOTHOLDS = ((0.0, 0.1), (0.0, -0.1))
 
 # Isaac observation noise (uniform half-widths, applied before scaling) and scales
 LIN_VEL_NOISE, ANG_VEL_NOISE, GRAV_NOISE, QPOS_NOISE, QVEL_NOISE, SCAN_NOISE = 0.15, 0.2, 0.05, 0.01, 1.5, 0.1
@@ -66,13 +52,13 @@ XY_DRIFT, Z_DRIFT = 0.05, 0.05
 
 
 class JointMap:
-    """Permutations between the simulator's (MJCF) joint order and Isaac Lab's order."""
+    """Permutations between MJCF joint order and the named policy interface."""
 
     # 按关节名称建立 MJCF 和 Isaac 之间的双向索引，并核对两边包含的关节。
-    def __init__(self, mj_joints: list[str], device: str):
-        assert sorted(mj_joints) == sorted(ISAAC_JOINTS)
-        self.m2i = torch.tensor([mj_joints.index(n) for n in ISAAC_JOINTS], device=device)  # x_isaac = x_mj[m2i]
-        self.i2m = torch.tensor([ISAAC_JOINTS.index(n) for n in mj_joints], device=device)  # x_mj = x_isaac[i2m]
+    def __init__(self, mj_joints: list[str], device: str, policy_joints=ISAAC_JOINTS):
+        assert len(set(mj_joints)) == len(mj_joints) and sorted(mj_joints) == sorted(policy_joints)
+        self.m2i = torch.tensor([mj_joints.index(n) for n in policy_joints], device=device)  # x_isaac = x_mj[m2i]
+        self.i2m = torch.tensor([policy_joints.index(n) for n in mj_joints], device=device)  # x_mj = x_isaac[i2m]
 
     # 将最后一维的关节数据从 MJCF 顺序重排为策略使用的 Isaac 顺序。
     def to_isaac(self, x: torch.Tensor) -> torch.Tensor:
@@ -100,7 +86,7 @@ def base_quantities(S):
 
 # 按 FPM 策略约定拼接机身状态、指令、关节状态和上一动作，应用相应的缩放及可选噪声。
 def policy_proprio(S, a_prev_isaac, cmd, q0_isaac, jmap: JointMap, bias_mj=None, noise: bool = True) -> torch.Tensor:
-    """First 99 entries of the base env's policy observation (Isaac order). ``bias_mj``: encoder bias (sim DR)."""
+    """Proprioceptive prefix in policy order. ``bias_mj``: encoder bias (sim DR)."""
     q, qd = S[4], S[5]
     v_b, w_b, g_b = base_quantities(S)
     q_rel = jmap.to_isaac(q if bias_mj is None else q + bias_mj) - q0_isaac
@@ -116,9 +102,9 @@ def policy_proprio(S, a_prev_isaac, cmd, q0_isaac, jmap: JointMap, bias_mj=None,
                       a_prev_isaac.clamp(-ACTION_CLIP, ACTION_CLIP)), -1)  # fmt: skip
 
 
-# 按预测器所需的顺序拼接 70 维输入，包含速度指令和关节状态。
+# 按预测器所需的顺序拼接 12 + 2J 维输入，包含速度指令和关节状态。
 def system_state(S, cmd, q0_isaac, jmap: JointMap) -> torch.Tensor:
-    """FPM input (70): base_lin_vel, base_ang_vel, projected_gravity, velocity_commands, joint_pos_rel, joint_vel."""
+    """FPM input: base_lin_vel, base_ang_vel, projected_gravity, velocity_commands, joint_pos_rel, joint_vel."""
     v_b, w_b, g_b = base_quantities(S)
     return torch.cat((v_b, w_b, g_b, cmd, jmap.to_isaac(S[4]) - q0_isaac, jmap.to_isaac(S[5])), -1)
 
@@ -218,17 +204,21 @@ for _i, _s in _JOINT_SINGLES:
 
 
 # 交换左右对应关节，并按旋转轴修正符号。
+H1_PERM, H1_SIGN = mirror_layout()
+
+
 def mirror_joints(x: torch.Tensor) -> torch.Tensor:
-    return x[..., JOINT_PERM] * torch.tensor(JOINT_SIGN, device=x.device, dtype=x.dtype)
+    perm, sign = (H1_PERM, H1_SIGN) if x.shape[-1] == len(H1_PERM) else (JOINT_PERM, JOINT_SIGN)
+    return x[..., perm] * x.new_tensor(sign)
 
 
 # 镜像机身向量和速度指令，再交换关节位置、速度和上一动作中的左右关节。
 def mirror_proprio(o: torch.Tensor) -> torch.Tensor:
-    """Mirror the 99-dim proprioceptive policy observation (the base env's vector signs)."""
+    """Mirror the proprioceptive policy observation (the base env's vector signs)."""
     s3 = lambda x, s: x * torch.tensor(s, device=x.device, dtype=x.dtype)  # noqa: E731
+    q, dq, previous = o[..., 12:].chunk(3, dim=-1)
     return torch.cat((s3(o[..., 0:3], (1.0, -1.0, 1.0)), s3(o[..., 3:6], (-1.0, 1.0, -1.0)), s3(o[..., 6:9], (1.0, -1.0, 1.0)),
-                      s3(o[..., 9:12], (1.0, -1.0, -1.0)), mirror_joints(o[..., 12:41]), mirror_joints(o[..., 41:70]),
-                      mirror_joints(o[..., 70:99])), -1)  # fmt: skip
+                      s3(o[..., 9:12], (1.0, -1.0, -1.0)), mirror_joints(q), mirror_joints(dq), mirror_joints(previous)), -1)  # fmt: skip
 
 
 # 交换双脚的落点及高度窗口，反转落点横向坐标并左右翻转各自窗口。

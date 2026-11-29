@@ -2,6 +2,25 @@
 
 import os
 
+ISAAC_JOINTS = [
+    "left_hip_pitch_joint", "right_hip_pitch_joint", "waist_yaw_joint",
+    "left_hip_roll_joint", "right_hip_roll_joint", "waist_roll_joint",
+    "left_hip_yaw_joint", "right_hip_yaw_joint", "waist_pitch_joint",
+    "left_knee_joint", "right_knee_joint",
+    "left_shoulder_pitch_joint", "right_shoulder_pitch_joint",
+    "left_ankle_pitch_joint", "right_ankle_pitch_joint",
+    "left_shoulder_roll_joint", "right_shoulder_roll_joint",
+    "left_ankle_roll_joint", "right_ankle_roll_joint",
+    "left_shoulder_yaw_joint", "right_shoulder_yaw_joint",
+    "left_elbow_joint", "right_elbow_joint",
+    "left_wrist_roll_joint", "right_wrist_roll_joint",
+    "left_wrist_pitch_joint", "right_wrist_pitch_joint",
+    "left_wrist_yaw_joint", "right_wrist_yaw_joint",
+]  # fmt: skip
+
+BOOTSTRAP_FOOTHOLDS = ((0.0, 0.1), (0.0, -0.1))
+
+# Legacy G1 dimensions for direct callers. Training uses RobotSpec for the selected robot.
 NUM_J = 29
 STATE_DIM = 3 + 4 + 3 + 3 + NUM_J + NUM_J  # p, quat(wxyz), v_w, w_w, q, qd
 # foot friction, torso com offset(3), encoder bias(29), joint friction loss, joint damping, armature scale,
@@ -22,11 +41,11 @@ UNITREE_G1 = os.path.join(ASSETS, "unitree_g1", "g1_29dof.xml")
 POSE_STD = {
     "std_standing": {".*": 0.05},
     "std_walking": {".*hip_pitch.*": 0.3, ".*hip_roll.*": 0.15, ".*hip_yaw.*": 0.15, ".*knee.*": 0.35,
-                    ".*ankle_pitch.*": 0.25, ".*ankle_roll.*": 0.1, ".*waist_yaw.*": 0.2, ".*waist_roll.*": 0.08,
+                    ".*_ankle_joint": 0.25, "torso_joint": 0.2, ".*ankle_pitch.*": 0.25, ".*ankle_roll.*": 0.1, ".*waist_yaw.*": 0.2, ".*waist_roll.*": 0.08,
                     ".*waist_pitch.*": 0.1, ".*shoulder_pitch.*": 0.15, ".*shoulder_roll.*": 0.15,
                     ".*shoulder_yaw.*": 0.1, ".*elbow.*": 0.15, ".*wrist.*": 0.3},
     "std_running": {".*hip_pitch.*": 0.5, ".*hip_roll.*": 0.2, ".*hip_yaw.*": 0.2, ".*knee.*": 0.6,
-                    ".*ankle_pitch.*": 0.35, ".*ankle_roll.*": 0.15, ".*waist_yaw.*": 0.3, ".*waist_roll.*": 0.08,
+                    ".*_ankle_joint": 0.35, "torso_joint": 0.3, ".*ankle_pitch.*": 0.35, ".*ankle_roll.*": 0.15, ".*waist_yaw.*": 0.3, ".*waist_roll.*": 0.08,
                     ".*waist_pitch.*": 0.2, ".*shoulder_pitch.*": 0.5, ".*shoulder_roll.*": 0.2,
                     ".*shoulder_yaw.*": 0.15, ".*elbow.*": 0.35, ".*wrist.*": 0.3},
 }  # fmt: skip

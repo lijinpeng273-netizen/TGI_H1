@@ -21,11 +21,12 @@ class TerrainFeatures:
     CRITIC_Y = (-0.4, 0.4, 5)
 
     # 预先建立足底、骨盆、价值网络和跌入沟槽检测所用的采样网格。
-    def __init__(self, hm: HeightMap, device: str):
+    def __init__(self, hm: HeightMap, device: str, foot_x=FOOT_X, foot_y=FOOT_Y, nominal_height=NOMINAL_HEIGHT):
         self.hm = hm
-        self.foot_grid = self._rect(self.FOOT_X, self.FOOT_Y, device)
+        self.foot_grid = self._rect(foot_x, foot_y, device)
+        self.nominal_height = nominal_height
         self.base_grid = self._rect(self.BASE_X, self.BASE_Y, device)
-        self.foot_center = (self.FOOT_X[2] // 2) * self.FOOT_Y[2] + self.FOOT_Y[2] // 2
+        self.foot_center = (foot_x[2] // 2) * foot_y[2] + foot_y[2] // 2
         self.critic_grid = self._rect(self.CRITIC_X, self.CRITIC_Y, device)
         self.hole_grid = self._rect((-0.3, 0.3, 5), (-0.3, 0.3, 5), device)
         nf, nb = self.foot_grid.shape[0], self.base_grid.shape[0]
@@ -95,4 +96,4 @@ class TerrainFeatures:
         R2 = self._yaw2(R)
         pts = self._points(p[..., :2], R2, self.critic_grid)
         # bilinear, so the value gradient reaches the base position
-        return (p[..., 2, None] - self.hm.query(pts) - NOMINAL_HEIGHT).clamp(-1.0, 1.0)
+        return (p[..., 2, None] - self.hm.query(pts) - self.nominal_height).clamp(-1.0, 1.0)
