@@ -22,6 +22,17 @@ class RobotSpec:
     waist: str
 
     @property
+    def impact_n(self):
+        if self.name == "h1":
+            # Nominal single-support weight plus 30% dynamic allowance, rounded to 10 N.
+            return 10.0 * round(1.30 * h1.load_parameters()["mass_kg"] * 9.81 / 10.0)
+        return 450.0
+
+    @property
+    def sole_half(self):
+        return h1.SOLE_HALF if self.name == "h1" else (0.093, 0.040)
+
+    @property
     def n(self):
         return len(self.joints)
 

@@ -16,6 +16,7 @@ def replay_fields(n_joints):
         "a": (n_joints, torch.float32),
         "a_prev": (n_joints, torch.float32),
         "c1": (2, torch.float32),
+        "f1": ((2, 3), torch.float32),  # world-frame mean force over this control step (N)
         "cmd": (3, torch.float32),
         "xi": (9 + n_joints, torch.float32),
         "ep_step": ((), torch.int32),

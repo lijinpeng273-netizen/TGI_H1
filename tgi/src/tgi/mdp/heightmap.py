@@ -15,6 +15,7 @@ class HeightMap:
         self.h = heights  # (NX, NY), world z
         self.ox, self.oy = origin_xy
         self.res = res
+        self.edge = self.lava = None
         self.nx, self.ny = heights.shape
 
     # 按地形边界铺设规则网格，在 GPU 上向下发射射线，将命中高度保存为高度图。
@@ -74,26 +75,51 @@ class HeightMap:
         import torch.nn.functional as F
 
         k = max(3, int(round(window / self.res)) | 1)
-        h = self.h[None, None]
+        h = self.h[None, None].cpu()  # on the CPU: the pooling and convolutions of a large map peak at several GB
         local_top = F.max_pool2d(h, k, stride=1, padding=k // 2)
         solid = (h > local_top - hole_depth).float()
+        lava = getattr(self, "lava", None)
+        if lava is not None:  # lava floors are never support
+            solid = solid * (1.0 - lava[None, None].cpu())
         r = max(1, int(round(3 * sigma / self.res)))
         x = torch.arange(-r, r + 1, device=h.device, dtype=torch.float32) * self.res
         g = torch.exp(-0.5 * (x / sigma) ** 2)
         g = g / g.sum()
         s = F.conv2d(F.pad(solid, (0, 0, r, r), mode="replicate"), g.view(1, 1, -1, 1))
         s = F.conv2d(F.pad(s, (r, r, 0, 0), mode="replicate"), g.view(1, 1, 1, -1))
-        self.support = s[0, 0]
+        self.support = s[0, 0].to(self.h.device)
+
+    def build_edge_field(self, dz: float = 0.03, radius: float = 0.04):
+        """Map in [0, 1]: 1 where the height changes by more than ``dz`` within ``radius`` (step nosings, stone
+        rims); queried bilinearly, so its gradient pushes the soles off edges toward the middle of treads."""
+        import torch.nn.functional as F
+
+        k = 2 * max(1, int(round(radius / self.res))) + 1
+        h = self.h[None, None].cpu()
+        hi = F.max_pool2d(h, k, stride=1, padding=k // 2)
+        lo = -F.max_pool2d(-h, k, stride=1, padding=k // 2)
+        self.edge = ((hi - lo) > dz).float()[0, 0].to(self.h.device)
 
     # 对预先生成的支撑分数做双线性插值，供足底支撑评估使用。
-    def query_support(self, xy: torch.Tensor) -> torch.Tensor:
-        """Bilinear support-field value at world xy (differentiable)."""
+    def _query_field(self, field: torch.Tensor | None, xy: torch.Tensor) -> torch.Tensor:
+        """Bilinear value of a map; an absent edge or pit field contributes zero."""
+        if field is None:
+            return torch.zeros_like(xy[..., 0])
         u = ((xy[..., 0] - self.ox) / self.res).clamp(0, self.nx - 1.001)
         v = ((xy[..., 1] - self.oy) / self.res).clamp(0, self.ny - 1.001)
         i0, j0 = u.floor().long(), v.floor().long()
         fu, fv = u - i0, v - j0
-        s = self.support
+        s = field
         return (s[i0, j0] * (1 - fu) + s[i0 + 1, j0] * fu) * (1 - fv) + (s[i0, j0 + 1] * (1 - fu) + s[i0 + 1, j0 + 1] * fu) * fv
+
+    def query_support(self, xy):
+        return self._query_field(self.support, xy)
+
+    def query_edge(self, xy):
+        return self._query_field(self.edge, xy)
+
+    def query_lava(self, xy):
+        return self._query_field(self.lava, xy)
 
     # 返回最近网格节点的原始高度，保留石块边缘等位置的高度突变。
     def query_nearest(self, xy: torch.Tensor) -> torch.Tensor:

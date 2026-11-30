@@ -8,6 +8,7 @@ This module does not import torch or Isaac Lab, so the options are parsed before
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import time
 
@@ -61,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--wm_window", type=int, default=8, help="autoregressive training window (steps)")
     g.add_argument("--wm_batches", type=int, default=8, help="world-model updates per iteration")
     g.add_argument("--wm_batch", type=int, default=2048)
+    g.add_argument("--force_w", type=float, default=0.5, help="Huber loss weight for per-foot XYZ forces (100 N units)")
     g.add_argument("--contact_w", type=float, default=0.5, help="weight of the contact loss")
     g.add_argument("--lr", type=float, default=2e-4, help="learning rate of the world model and the critic")
     g.add_argument("--wm_opt", type=str, default="muon", choices=["adam", "muon"],
@@ -100,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--fpm_batch", type=int, default=4096)
 
     g = p.add_argument_group("rewards and terminations")
+    g.add_argument("--impact_n", type=float, help="single-foot mean force threshold in N (H1 ~660, G1 450)")
+    g.add_argument("--w_impact", type=float, default=-1.0, help="penalty per 100 N over the per-foot threshold")
+    g.add_argument("--w_edge", type=float, default=-0.5, help="penalty on loaded sole share at terrain edges")
+    g.add_argument("--w_flat", type=float, default=-300.0, help="penalty on loaded sole gap variance (m^2)")
+    g.add_argument("--lava_clear", type=float, default=0.05, help="end a step into a stepping-stone pit at this clearance (m); 0 disables")
     g.add_argument("--w_gait", type=float, default=0.25)
     g.add_argument("--w_foothold", type=float, default=-3.0, help="contact x (unsupported sole share + 1 - support field)")
     g.add_argument("--w_upright", type=float, default=0.25)
@@ -141,7 +148,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 # 解析参数并确定日志目录，选择完整高度扫描时自动关闭落脚点预测器。
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    cfg = build_parser().parse_args(argv)
+    parser = build_parser()
+    cfg = parser.parse_args(argv)
+    if cfg.impact_n is not None and (not math.isfinite(cfg.impact_n) or cfg.impact_n <= 0):
+        parser.error("--impact_n must be finite and positive")
+    if not math.isfinite(cfg.force_w) or cfg.force_w < 0:
+        parser.error("--force_w must be finite and nonnegative")
     if cfg.log_dir is None:
         cfg.log_dir = os.path.join(REPO, "logs", time.strftime("%Y-%m-%d_%H-%M-%S"))
     cfg.log_dir = os.path.abspath(cfg.log_dir)

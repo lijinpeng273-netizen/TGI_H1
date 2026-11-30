@@ -59,8 +59,15 @@ class TerrainFeatures:
         # argmax + gather instead of amax (compiled amax gave NaN gradients)
         return p[..., 2] - h.gather(-1, h.detach().argmax(-1, keepdim=True)).squeeze(-1)
 
+    def sole_samples(self, fp, foot_R):
+        # Full rotation puts the long H1 toe at its actual world xy and height.
+        xyz = fp.unsqueeze(-2) + (foot_R[..., :, :2].unsqueeze(-3) @ self.foot_grid.unsqueeze(-1)).squeeze(-1)
+        xy = xyz[..., :2]
+        height = self.hm.query(xy)
+        return xy, height, xyz[..., 2] - height
+
     # 拼出骨盆离地高度、周边地形及足底扫描，同时计算净空、粗糙度和两种支撑不足指标。
-    def wm_features(self, p, R, fp, foot_R) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def wm_features(self, p, R, fp, foot_R, sole_samples=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """fp: foot sites (..., 2, 3); foot_R: foot rotations (..., 2, 3, 3).
 
         Returns (features, foot clearance (..., 2), terrain roughness under each sole (..., 2), unsupported sole share
@@ -71,8 +78,7 @@ class TerrainFeatures:
         hb = (p[..., 2] - h0).unsqueeze(-1)
         # relative heights clamped to +-1 m
         base = (self.hm.query(self._points(p[..., :2], R2, self.base_grid)) - h0.unsqueeze(-1)).clamp(-1.0, 1.0)
-        pts = self._points(fp[..., :2], self._yaw2(foot_R), self.foot_grid)  # (..., 2, 15, 2)
-        h = self.hm.query(pts)
+        pts, h, _ = self.sole_samples(fp, foot_R) if sole_samples is None else sole_samples
         h_c = h[..., self.foot_center]
         clear = fp[..., 2] - h_c
         rel = (h - h_c.unsqueeze(-1)).clamp(-1.0, 1.0)

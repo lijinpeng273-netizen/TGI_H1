@@ -53,6 +53,9 @@ class IsaacLocoSim:
         if fixed_dynamics and robot != "h1":
             raise ValueError("--fixed_dynamics is an H1 calibration option")
         cfg = cfg or make_isaac_env_cfg(num_envs, seed, stones_share, pit_step=pit_step, robot=robot)
+        self.decimation = int(cfg.decimation)
+        cfg.scene.contact_forces.update_period = cfg.sim.dt
+        cfg.scene.contact_forces.history_length = max(self.decimation, cfg.scene.contact_forces.history_length)
         if sgs_spawns > 1:  # spawn patches tile the reset event's square instead of widening it
             n = int(round(sgs_spawns ** 0.5))
             assert n * n == sgs_spawns, sgs_spawns
@@ -304,6 +307,11 @@ class IsaacLocoSim:
     def command(self) -> torch.Tensor:
         return self.env.command_manager.get_command("base_velocity").clone()
 
+    def foot_forces(self) -> torch.Tensor:
+        """Net contact force on each foot (N, 2, 3), world frame, averaged over the control step's physics substeps
+        (labels of the world model's contact forces)."""
+        return self.contact.data.net_forces_w_history.torch[:, :self.decimation][:, :, self.feet].mean(1)
+
     # 把两脚的合接触力与阈值比较，得到世界模型所需的接触标签。
     def foot_contact(self) -> torch.Tensor:
         f = self.contact.data.net_forces_w.torch[:, self.feet]
@@ -317,7 +325,8 @@ class IsaacLocoSim:
         if not self._first:
             if self._snap is None:
                 imp = self.env.scene.terrain
-                self._snap = (self.flat_state(), self.foot_contact(), imp.terrain_levels.clone(), imp.terrain_types.clone())
+                self._snap = (self.flat_state(), self.foot_contact(), imp.terrain_levels.clone(), imp.terrain_types.clone(),
+                              self.foot_forces())
             self._sgs.record(self.cfg_id[ids], self._success(ids))
         imp = self.env.scene.terrain
         cols = imp.terrain_origins.shape[1]
@@ -412,12 +421,12 @@ class IsaacLocoSim:
         self._snap = None
         _, rew, term, timeout, extras = self.env.step(a[:, self.action_from_mj])
         self._enforce_straight()  # (the 10 s command resample redraws heading envs and ang_vel_z)
-        s1, c1 = self.flat_state(), self.foot_contact()
+        s1, c1, f1 = self.flat_state(), self.foot_contact(), self.foot_forces()
         done = term | timeout
         ids = done.nonzero(as_tuple=False).squeeze(-1)
         if len(ids) > 0:  # finished episodes: their pre-reset state, captured inside the reset
-            s1[ids], c1[ids] = self._snap[0][ids], self._snap[1][ids]
-        out = {"s": s, "a": a.clone(), "a_prev": a_prev, "s1": s1, "c1": c1, "cmd": cmd, "xi": xi,
+            s1[ids], c1[ids], f1[ids] = self._snap[0][ids], self._snap[1][ids], self._snap[4][ids]
+        out = {"s": s, "a": a.clone(), "a_prev": a_prev, "s1": s1, "c1": c1, "f1": f1, "cmd": cmd, "xi": xi,
                "r_sim": rew.clone(), "term": term.clone(), "done": done.clone(), "ep_step": self.ep_len.clone()}
         self.ep_ret += rew
         self.ep_len += 1
@@ -438,6 +447,32 @@ class IsaacLocoSim:
             self.start_xy[ids] = self.robot.data.root_link_pose_w.torch[ids, :2]
         out["log_step"] = {}
         self.pre_step()
+        return out
+
+    LAVA_DZ = 0.10  # stones tiles: terrain more than this below the platform top is the pit floor (stone tops +-5 cm)
+
+    def lava_mask(self, hm) -> torch.Tensor:
+        """(nx, ny) 1 on the pit floor of stepping-stone tiles (the floor is lava there), else 0."""
+        gen = self.cfg.scene.terrain.terrain_generator
+        names = list(gen.sub_terrains.keys())
+        stone_types = [i for i, n in enumerate(names) if n.startswith("stepping_stones")]
+        org = self.env.scene.terrain.terrain_origins  # (rows, cols, 3): tile centres at the platform top
+        sx, sy = gen.size
+        dev = hm.h.device
+        xs = hm.ox + hm.res * torch.arange(hm.nx, device=dev)
+        ys = hm.oy + hm.res * torch.arange(hm.ny, device=dev)
+        out = torch.zeros_like(hm.h)
+        for c in range(org.shape[1]):
+            if int(self.col_type[c]) not in stone_types:
+                continue
+            for r in range(org.shape[0]):
+                ox, oy, oz = (float(v) for v in org[r, c])
+                i = ((xs > ox - sx / 2) & (xs < ox + sx / 2)).nonzero().squeeze(-1)
+                j = ((ys > oy - sy / 2) & (ys < oy + sy / 2)).nonzero().squeeze(-1)
+                if len(i) == 0 or len(j) == 0:
+                    continue
+                blk = hm.h[i[0]:i[-1] + 1, j[0]:j[-1] + 1]
+                out[i[0]:i[-1] + 1, j[0]:j[-1] + 1] = (blk < oz - self.LAVA_DZ).float()
         return out
 
     # 把建场景时保存的地形网格按指定分辨率转换为可查询的全局高度图。

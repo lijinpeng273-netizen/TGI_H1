@@ -45,6 +45,11 @@ class RewardCfg:
     w_reach: float = -10.0
     reach_x: float = 0.6
     reach_y: float = 0.3
+    w_edge: float = -0.5
+    w_flat: float = -300.0
+    w_impact: float = -1.0
+    impact_n: float = 450.0  # G1 default; build_mdp resolves the selected robot
+    lava_clear: float = 0.05
     w_still: float = -1.0  # standing commands: per foot out of contact
     # the base env's joint-deviation L1 regularizers (fpm/env_cfg.py RewardsCfg)
     w_dev_waist: float = -1.0
@@ -125,12 +130,40 @@ class MDP:
         self.critic_dim = 12 + 2 * self.n + terrain.wm_dim + 2 + 6 + 3 + XI_N_DIM + terrain.critic_dim
 
     # 从给定状态求出双脚与躯干运动，再查地形，供本步的感知、奖励和终止共用。
-    def context(self, S) -> dict:
+    def context(self, S, contact_frames=False) -> dict:
         p, R, v, w, q, qd = S
-        fp, fv, rot, bpos = self.kin.forward(p, R, v, w, q, qd)
-        tf, clear, rough, unsup = self.terrain.wm_features(p, R, fp, rot[..., 1:3, :, :])
-        return {"fp": fp, "fv": fv, "rot": rot, "tf": tf, "clear": clear, "rough": rough, "unsup": unsup, "hb": tf[..., 0],
-                "torso_p": bpos[..., 0, :], "torso_R": rot[..., 0, :, :], "hole": self.terrain.hole_margin(p, R)}
+        fp, fv, rot, bpos, *frames = self.kin.forward(p, R, v, w, q, qd, contact_frames=contact_frames)
+        foot_R = rot[..., 1:3, :, :]
+        samples = self.terrain.sole_samples(fp, foot_R)
+        xy, _, gap = samples
+        tf, clear, rough, unsup = self.terrain.wm_features(p, R, fp, foot_R, samples)
+        minimum = self.minimum_gap(gap)
+        K = {"fp": fp, "fv": fv, "rot": rot, "tf": tf, "clear": clear, "rough": rough, "unsup": unsup,
+             "hb": tf[..., 0], "torso_p": bpos[..., 0, :], "torso_R": rot[..., 0, :, :],
+             "hole": self.terrain.hole_margin(p, R), "gap_min": minimum,
+             "flat": (gap - gap.mean(-1, keepdim=True)).clamp(-0.05, 0.05).square().mean(-1),
+             "edge": self.terrain.hm.query_edge(xy).mean(-1)}
+        if contact_frames:
+            K["geo"] = self.contact_geometry(fp, foot_R, minimum, *frames)
+        return K
+
+    @staticmethod
+    def minimum_gap(gap):
+        return gap.gather(-1, gap.detach().argmin(-1, keepdim=True)).squeeze(-1)
+
+    @staticmethod
+    def contact_geometry(fp, foot_R, minimum, axes, origins):
+        # 2D TGI models upward-facing support surfaces in a heightmap.
+        normal = torch.zeros_like(fp)
+        normal[..., 2] = 1.0
+        return {"phi": minimum, "n": normal, "x": fp, "foot_R": foot_R, "ax": axes, "org": origins}
+
+    def wm_inputs(self, S):
+        fp, _, rot, _, axes, origins = self.kin.forward(*S, contact_frames=True)
+        foot_R = rot[..., 1:3, :, :]
+        samples = self.terrain.sole_samples(fp, foot_R)
+        tf = self.terrain.wm_features(S[0], S[1], fp, foot_R, samples)[0]
+        return tf, self.contact_geometry(fp, foot_R, self.minimum_gap(samples[2]), axes, origins)
 
     # 只计算世界模型推进一步所需的地形向量，适用于反复展开的动力学训练。
     def wm_terrain(self, S) -> torch.Tensor:
@@ -156,7 +189,7 @@ class MDP:
 
     # 按步长加权合并指令跟踪、姿态、动作变化和足地相互作用等奖惩，可同时返回分项值。
     def reward(self, S, K, c, a, a_prev, cmd, dt: float, terms: bool = False):
-        """Per-step reward (scaled by dt). ``c``: foot contact probabilities (..., 2)."""
+        """Per-step reward. c is contact probability; K["force_n"] is the transition mean-force norm for each sole."""
         cf = self.cfg
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
@@ -181,7 +214,7 @@ class MDP:
         r_rate = ((a - a_prev) ** 2).sum(-1)
         # 移动的脚离地不足会产生净空惩罚，接触概率则给脚底滑动惩罚加权。
         vxy = fv[..., :2].norm(dim=-1)
-        dc = torch.relu(cf.clearance_target - K["clear"])
+        dc = torch.relu(cf.clearance_target - K["gap_min"])
         r_clear = (dc * vxy).sum(-1) * active
         r_slip = ((fv[..., :2] ** 2).sum(-1) * c).sum(-1) * active
         r_bav = (w[..., :2] ** 2).sum(-1)
@@ -197,13 +230,32 @@ class MDP:
         dev_abs = (q - self.default_q).abs()
         r_dev = (cf.w_dev_waist * (dev_abs * self.m_waist).sum(-1) + cf.w_dev_hip * (dev_abs * self.m_hip).sum(-1)
                  + cf.w_dev_arms * (dev_abs * self.m_arms).sum(-1))
-        r = (cf.w_lin * r_lin + cf.w_ang * r_ang + cf.w_upright * r_up + cf.w_pose * r_pose + cf.w_limits * r_lim
+        r_edge = (c * K["edge"]).sum(-1)
+        r_flat = (c * K["flat"]).sum(-1)
+        r_impact = (torch.relu(K["force_n"] - cf.impact_n) / 100.0).sum(-1)
+        r = (cf.w_impact * r_impact + cf.w_edge * r_edge + cf.w_flat * r_flat
+             + cf.w_lin * r_lin + cf.w_ang * r_ang + cf.w_upright * r_up + cf.w_pose * r_pose + cf.w_limits * r_lim
              + cf.w_action_rate * r_rate + cf.w_clearance * r_clear + cf.w_slip * r_slip + cf.w_body_ang_vel * r_bav
              + cf.w_gait * r_gait + cf.w_foothold * r_foothold + cf.w_still * r_still + cf.w_reach * r_reach + r_dev + r_extra) * dt  # fmt: skip
         if terms:
             return r, {"lin": r_lin, "ang": r_ang, "upright": r_up, "pose": r_pose, "limits": r_lim, "rate": r_rate,
-                       "clear": r_clear, "slip": r_slip, "gait": r_gait, "foothold": r_foothold, "dev": r_dev, "still": r_still, "reach": r_reach}  # fmt: skip
+                       "impact": r_impact, "edge": r_edge, "flat": r_flat, "clear": r_clear, "slip": r_slip, "gait": r_gait, "foothold": r_foothold, "dev": r_dev, "still": r_still, "reach": r_reach}  # fmt: skip
         return r
+
+    def pit_floor_hit(self, fp, clear):
+        over_pit = self.terrain.hm.query_lava(fp[..., :2]) > 0.5
+        return (over_pit & (clear < self.cfg.lava_clear)).any(-1)
+
+    def extra_termination(self, S):
+        p, R = S[:2]
+        result = torch.zeros_like(p[..., 0], dtype=torch.bool)
+        if self.cfg.term_hole > 0:
+            result = self.terrain.hole_margin(p, R) < self.cfg.term_hole
+        if self.cfg.lava_clear > 0:
+            feet = self.kin.forward(*S)[0]
+            clear = feet[..., 2] - self.terrain.hm.query(feet[..., :2])
+            result = result | self.pit_floor_hit(feet, clear)
+        return result
 
     # 用倾斜角、骨盆离地高度及可选的沟槽判据生成布尔终止标记。
     def termination(self, S, K) -> torch.Tensor:
@@ -211,6 +263,8 @@ class MDP:
         out = (R[..., 2, 2] < math.cos(self.cfg.term_angle)) | (K["hb"] < self.cfg.term_height)
         if self.cfg.term_hole > 0:
             out = out | (K["hole"] < self.cfg.term_hole)
+        if self.cfg.lava_clear > 0:
+            out = out | self.pit_floor_hit(K["fp"], K["clear"])
         return out
 
     # 把相同的失稳判据平滑成可微的终止权重，用于衰减想象回报。
@@ -220,6 +274,9 @@ class MDP:
             (K["hb"] - self.cfg.term_height) / tz)
         if self.cfg.term_hole > 0:
             alive = alive * torch.sigmoid((K["hole"] - self.cfg.term_hole) / tz)
+        if self.cfg.lava_clear > 0:
+            pit = self.terrain.hm.query_lava(K["fp"][..., :2])
+            alive = alive * (1 - pit * torch.sigmoid((self.cfg.lava_clear - K["clear"]) / tz)).prod(-1)
         return 1 - alive
 
     # 拼接姿态和速度特征、双脚接触与位置、指令、动力学参数和地形扫描，供价值网络估值。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import os
 import time
 
@@ -17,7 +18,7 @@ def _mean(xs) -> float:
 
 
 class TrainLogger:
-    def __init__(self, log_dir: str, resume: bool, log_every: int, terrain_names: list[str], device: str):
+    def __init__(self, log_dir: str, resume: bool, log_every: int, terrain_names: list[str], device: str, impact_n: float):
         self.log_every = log_every
         self.terrain_names = terrain_names
         self.csv = open(os.path.join(log_dir, "train_log.csv"), "a")
@@ -25,6 +26,16 @@ class TrainLogger:
             self.csv.write(COLUMNS + "\n")
         self.sim = {k: [] for k in ("r", "vel_err", "ep_len", "ep_ret", "term", "done", "level")}
         self.upd = {k: [] for k in ("wm", "wm8", "acc", "fpm", "pi", "v", "ir", "gn", "surv")}
+        self.impact_n = impact_n
+        # 10 N bins, plus an overflow bin. Accumulate all loaded sole-steps in the logging interval.
+        self.force_hist = torch.zeros(402, device=device, dtype=torch.long)
+        self.force_over = torch.zeros((), device=device, dtype=torch.long)
+        self.force_errors = []
+        self.force_path = os.path.join(log_dir, "foot_force.csv")
+        if not os.path.exists(self.force_path) or os.path.getsize(self.force_path) == 0:
+            with open(self.force_path, "w", newline="") as stream:
+                csv.writer(stream).writerow(("iteration", "impact_n", "loaded_sole_steps", "p50_n", "p95_n",
+                                             "p99_n", "over_fraction", "wm_vector_error_n"))
         self.ep_terms: dict[str, list] = {}
         # per terrain type: episodes, terminations, summed level, summed length
         self.terrain = torch.zeros(N_TERRAIN_TYPES, 4, device=device)
@@ -32,6 +43,11 @@ class TrainLogger:
 
     def add_transition(self, out: dict, S1, dt: float):
         """One simulator step (``IsaacLocoSim.step`` output and the next state)."""
+        force = out["f1"].norm(dim=-1).flatten()
+        loaded = torch.isfinite(force) & (force > 1.0)
+        bins = (force / 10).ceil().long().clamp(0, self.force_hist.numel() - 1)
+        self.force_hist.scatter_add_(0, bins, loaded.long())
+        self.force_over += ((force > self.impact_n) & loaded).sum()
         self.sim["r"].append(out["r_sim"].mean() / dt)
         Rt = S1[1].transpose(-1, -2)
         v_b = (Rt @ S1[2].unsqueeze(-1)).squeeze(-1)
@@ -52,7 +68,8 @@ class TrainLogger:
     def add_level(self, level: torch.Tensor):
         self.sim["level"].append(level)
 
-    def add_wm(self, loss, err8, acc):
+    def add_wm(self, loss, err8, acc, force_err):
+        self.force_errors.append(force_err)
         self.upd["wm"].append(loss), self.upd["wm8"].append(err8), self.upd["acc"].append(acc)
 
     def add_fpm(self, loss):
@@ -73,6 +90,19 @@ class TrainLogger:
                _mean(s["ep_len"]), _mean(s["ep_ret"]), term_frac, _mean(s["level"]), ips, lr]  # fmt: skip
         self.csv.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
         self.csv.flush()
+        cumulative = self.force_hist.cumsum(0).cpu()
+        count = int(cumulative[-1])
+        quantiles = []
+        for pct in (50, 95, 99):
+            rank = (count * pct + 99) // 100
+            idx = int(torch.searchsorted(cumulative, rank))
+            quantiles.append(idx * 10 if count and idx < len(cumulative) - 1 else "")
+        with open(self.force_path, "a", newline="") as stream:
+            csv.writer(stream).writerow((it, self.impact_n, count, *quantiles,
+                                         float(self.force_over) / count if count else "", _mean(self.force_errors)))
+        self.force_hist.zero_()
+        self.force_over.zero_()
+        self.force_errors.clear()
         print(f"it {it} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.3f} cacc {row[5]:.3f} fpm {row[6]:.4f} | "
               f"pi {row[7]:.3f} v {row[8]:.4f} imag_r {row[9]:.3f} gn {row[10]:.2f} surv {row[11]:.3f} | sim_r {row[12]:.3f} "
               f"verr {row[13]:.3f} ep_len {row[14]:.0f} ep_r {row[15]:.3f} term {term_frac:.2f} lvl {row[17]:.2f} | "

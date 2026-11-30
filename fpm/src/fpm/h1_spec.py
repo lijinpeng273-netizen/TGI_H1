@@ -13,6 +13,7 @@ ARM_NAMES = tuple(f"{s}_{j}_joint" for s in SIDES for j in ("shoulder_pitch", "s
 JOINT_NAMES = LEG_NAMES + ("torso_joint",) + ARM_NAMES
 FEET = tuple(f"{s}_ankle_link" for s in SIDES)
 SOLE_OFFSET = (0.05, 0.0, -0.07)
+SOLE_HALF = (0.150, 0.015)  # half-extents of the calibrated collision mesh, m
 SOLE_X, SOLE_Y = (-0.144, 0.144, 5), (-0.012, 0.012, 3)
 BOOTSTRAP = ((0.08947, 0.20286), (0.08947, -0.20286))
 STANDING_HEIGHT = 0.98105
@@ -63,6 +64,7 @@ def load_parameters():
     drives = {name: DRIVE_BY_JOINT[name.removeprefix("left_").removeprefix("right_").removesuffix("_joint")]
               for name in JOINT_NAMES}
     return {
+        "mass_kg": sum(float(i.attrib["mass"]) for i in tree.findall(".//worldbody//inertial")),
         "home_height": home[2],
         "default_q": dict(zip(names, home[7:])),
         "kp": {name: drive[0] for name, drive in drives.items()},

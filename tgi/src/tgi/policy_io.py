@@ -34,12 +34,14 @@ def build_mdp(sim, device: str, reward_cfg: RewardCfg | None = None, field_windo
     """Terrain mesh -> heightmap (+ support field), MJCF kinematics, MJCF-ordered limits."""
     hm = sim.heightmap(device, res=hm_res)
     hm.exact_support = hm_exact
+    hm.lava = sim.lava_mask(hm)
+    hm.build_edge_field()
     hm.build_support_field(window=field_window, hole_depth=field_hole)
     lo, hi = sim.soft_limits
     spec = sim.spec
     terrain = TerrainFeatures(hm, device, spec.sole_x, spec.sole_y, spec.nominal_height)
     kin = HumanoidKinematics(sim.kin_model, sim.joint_names, device, body_names=("torso_link", *spec.feet))
-    mdp = MDP(kin, terrain, sim.default_q, sim.joint_names, lo, hi, sim.action_scale, reward_cfg or RewardCfg(), spec.joints)
+    mdp = MDP(kin, terrain, sim.default_q, sim.joint_names, lo, hi, sim.action_scale, reward_cfg or RewardCfg(impact_n=spec.impact_n), spec.joints)
     mdp.scan = FullHeightScan(hm, device) if SCAN["mode"] == "full" else FootholdScan(hm, device)
     return mdp
 
@@ -94,7 +96,8 @@ class SimRunner:
         else:
             fh = bootstrap_footholds(sim.N, sim.device, sim.spec.footholds)
         self.footholds = fh
-        K = mdp.context(S)
+        _, _, rot, pos = mdp.kin.forward(*S)
+        K = {"torso_R": rot[..., 0, :, :], "torso_p": pos[..., 0, :]}
         extra, pts, hz = perceive(mdp, S, K, fh, self.xy_drift, self.z_drift, self.noise, return_points=True)
         self.vis = {"pts": pts, "hz": hz}
         return o, extra
